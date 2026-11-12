@@ -255,17 +255,21 @@ fn active_mut(learning: &mut Learning) -> Result<&mut Topic, String> {
     learning.topics.iter_mut().find(|topic| topic.id == active).ok_or_else(|| "No topic is open. Open or build one first.".into())
 }
 
-/// Opens a practice scenario on a step (from 1) of the active topic,
-/// replacing any unfinished one.
+/// Opens a practice scenario on a step (from 1) of the active topic. Only
+/// one scenario is open at a time, so any unfinished one is dropped.
 pub fn start_scenario(learning: &mut Learning, step: usize, kind: Kind, brief: &str, now: &str) -> Result<(), String> {
-    let topic = active_mut(learning)?;
-    if step == 0 || step > topic.steps.len() {
-        return Err(format!("There is no step {step}; the roadmap has {}.", topic.steps.len()));
+    let count = active_mut(learning)?.steps.len();
+    if step == 0 || step > count {
+        return Err(format!("There is no step {step}; the roadmap has {count}."));
     }
     let brief = brief.trim();
     if brief.is_empty() {
         return Err("Give the scenario a short brief.".into());
     }
+    for topic in &mut learning.topics {
+        topic.scenario = None;
+    }
+    let topic = active_mut(learning)?;
     topic.scenario = Some(Scenario { step, kind, brief: brief.to_owned(), started: now.to_owned() });
     now.clone_into(&mut topic.updated);
     Ok(())
@@ -274,8 +278,18 @@ pub fn start_scenario(learning: &mut Learning, step: usize, kind: Kind, brief: &
 /// Grades the open scenario against its rubric: one score per criterion,
 /// 0 to 3. Saves the attempt on its step and closes the scenario.
 pub fn grade(learning: &mut Learning, scores: Vec<Score>, feedback: &str, now: &str) -> Result<(usize, Attempt), String> {
-    let topic = active_mut(learning)?;
-    let scenario = topic.scenario.clone().ok_or("There's no scenario to grade. Start one with start_scenario.")?;
+    // The topic that owns the scenario, whichever one the window shows.
+    let topic = learning
+        .topics
+        .iter_mut()
+        .filter(|topic| topic.scenario.is_some())
+        .max_by(|a, b| a.scenario.as_ref().map(|s| &s.started).cmp(&b.scenario.as_ref().map(|s| &s.started)))
+        .ok_or("There's no scenario to grade. Start one with start_scenario.")?;
+    let scenario = topic.scenario.clone().ok_or("There's no scenario to grade.")?;
+    if scenario.step == 0 || scenario.step > topic.steps.len() {
+        topic.scenario = None;
+        return Err("That scenario's step no longer exists. Start a new one.".into());
+    }
     let rubric = criteria(scenario.kind);
     let mut ordered = Vec::with_capacity(rubric.len());
     for criterion in rubric {
@@ -412,12 +426,26 @@ fn path(app: &AppHandle) -> Result<PathBuf, AppError> {
     Ok(folder.join("learning.json"))
 }
 
-fn read_unlocked(app: &AppHandle) -> Result<Learning, AppError> {
-    match std::fs::read_to_string(path(app)?) {
-        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+/// Reads the store. A file that no longer parses is moved to
+/// `learning.bad.json` before starting fresh, so the next save can't wipe
+/// the user's topics for good.
+fn load(file: &std::path::Path) -> Result<Learning, AppError> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(learning) => Ok(learning),
+            Err(error) => {
+                log::warn!("learning.json is unreadable ({error}); set aside as learning.bad.json");
+                std::fs::rename(file, file.with_file_name("learning.bad.json")).map_err(|error| AppError::Configuration(error.to_string()))?;
+                Ok(Learning::default())
+            }
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Learning::default()),
         Err(error) => Err(AppError::Configuration(error.to_string())),
     }
+}
+
+fn read_unlocked(app: &AppHandle) -> Result<Learning, AppError> {
+    load(&path(app)?)
 }
 
 pub fn read(app: &AppHandle) -> Result<Learning, AppError> {
@@ -715,6 +743,35 @@ mod tests {
         assert_eq!(attempt.scores[0].criterion, criteria(Kind::Troubleshooting)[0], "kept in rubric order");
         assert!(learning.topics[0].scenario.is_none());
         assert_eq!(learning.topics[0].steps[0].attempts.len(), 1);
+    }
+
+    #[test]
+    fn a_grade_lands_on_the_scenario_topic_even_after_switching_topics() {
+        let mut learning = help_desk();
+        start_scenario(&mut learning, 1, Kind::Troubleshooting, "Stale call", "t0").unwrap();
+        add_sources(&mut learning, vec![source("https://roadmap.sh/dsa")]);
+        let dsa = vec![step("Arrays", "https://roadmap.sh/dsa"), step("Trees", "https://roadmap.sh/dsa"), step("Graphs", "https://roadmap.sh/dsa")];
+        save_roadmap(&mut learning, "DSA", "", dsa, "t1").unwrap();
+        start_scenario(&mut learning, 2, Kind::Applying, "Slow search", "t2").unwrap();
+        assert!(learning.topics[0].scenario.is_none(), "one scenario at a time");
+        learning.active = learning.topics[0].id.clone();
+        let (step, _) = grade(&mut learning, scores(Kind::Applying, [3, 3, 3, 3]), "", "t3").unwrap();
+        assert_eq!(step, 2);
+        assert_eq!(learning.topics[1].steps[1].attempts.len(), 1);
+        assert!(learning.topics[0].steps.iter().all(|step| step.attempts.is_empty()));
+    }
+
+    #[test]
+    fn an_unreadable_store_is_set_aside_not_overwritten() {
+        let folder = std::env::temp_dir().join(format!("voiceflow-learning-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("learning.json");
+        assert_eq!(load(&file).unwrap(), Learning::default(), "no file yet");
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(load(&file).unwrap(), Learning::default());
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(folder.join("learning.bad.json")).unwrap(), "{ not json", "kept for recovery");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
