@@ -256,6 +256,18 @@ pub struct AppSettings {
     pub voice_agent_personality: String,
     /// Let the voice agent open apps and websites when asked.
     pub voice_agent_can_act: bool,
+    /// Who speaks the voice agent's replies: "deepgram" or "elevenlabs".
+    /// Listening (speech to text) is always Deepgram.
+    pub tts_provider: String,
+    /// ElevenLabs model id (see `elevenlabs::MODELS`).
+    pub eleven_model: String,
+    /// ElevenLabs voice id and its name, for showing without a fetch.
+    pub eleven_voice_id: Option<String>,
+    pub eleven_voice_name: Option<String>,
+    /// Let the agent write audio tags like [laughs] for models that perform them.
+    pub eleven_expressive: bool,
+    /// "subtle", "balanced" or "expressive": how often it uses them.
+    pub eleven_intensity: String,
     /// Start the voice agent by saying "Hey Flow". Off by default: it keeps
     /// the microphone open (recognition is local to this PC).
     pub wake_word_enabled: bool,
@@ -330,6 +342,12 @@ impl Default for AppSettings {
             voice_agent_personality: "friendly".into(),
             voice_agent_can_act: true,
             wake_word_enabled: false,
+            tts_provider: "deepgram".into(),
+            eleven_model: crate::elevenlabs::DEFAULT_MODEL.into(),
+            eleven_voice_id: None,
+            eleven_voice_name: None,
+            eleven_expressive: true,
+            eleven_intensity: "balanced".into(),
             numerals: false,
             store_raw_transcript: true,
             store_normalized_transcript: true,
@@ -427,6 +445,12 @@ impl AppSettings {
         ) {
             return Err("overlay position is not a supported anchor".into());
         }
+        if !matches!(self.tts_provider.as_str(), "deepgram" | "elevenlabs") {
+            return Err("text to speech provider must be deepgram or elevenlabs".into());
+        }
+        if !matches!(self.eleven_intensity.as_str(), "subtle" | "balanced" | "expressive") {
+            return Err("expression intensity must be subtle, balanced or expressive".into());
+        }
         if !crate::personality::NAMES.contains(&self.voice_agent_personality.as_str()) {
             return Err("unknown voice agent personality".into());
         }
@@ -464,6 +488,7 @@ pub struct CredentialStatus {
     pub cleanup: bool,
     pub assistant: bool,
     pub search: bool,
+    pub elevenlabs: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

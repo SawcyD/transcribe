@@ -243,6 +243,24 @@ pub async fn delete_provider_credential(provider: String) -> Result<(), AppError
         .map_err(|error| AppError::Credential(error.to_string()))?
 }
 
+/// ElevenLabs models VoiceFlow can speak with, and which take audio tags.
+#[tauri::command]
+pub fn elevenlabs_models() -> &'static [crate::elevenlabs::Model] {
+    &crate::elevenlabs::MODELS
+}
+
+/// The account's voices, for the voice picker.
+#[tauri::command]
+pub async fn elevenlabs_voices() -> Result<Vec<crate::elevenlabs::Voice>, AppError> {
+    crate::elevenlabs::voices().await
+}
+
+/// Tests the key and returns credit use ("Test connection").
+#[tauri::command]
+pub async fn elevenlabs_account() -> Result<crate::elevenlabs::Account, AppError> {
+    crate::elevenlabs::account().await
+}
+
 #[tauri::command]
 pub async fn credential_status() -> Result<CredentialStatus, AppError> {
     tokio::task::spawn_blocking(|| CredentialStatus {
@@ -250,6 +268,7 @@ pub async fn credential_status() -> Result<CredentialStatus, AppError> {
         cleanup: security::exists(CredentialKind::Cleanup),
         assistant: security::exists(CredentialKind::Assistant),
         search: security::exists(CredentialKind::Search),
+        elevenlabs: security::exists(CredentialKind::ElevenLabs),
     })
     .await
     .map_err(|error| AppError::Credential(error.to_string()))
@@ -436,6 +455,21 @@ pub fn planner_save_task(app: AppHandle, task: crate::planner::Task) -> Result<c
 #[tauri::command]
 pub fn planner_remove_task(app: AppHandle, id: String) -> Result<(), AppError> {
     crate::planner::remove(&app, &id)
+}
+
+#[tauri::command]
+pub fn notes_read(app: AppHandle) -> Result<String, AppError> {
+    crate::notes::read(&app)
+}
+
+#[tauri::command]
+pub fn notes_save(app: AppHandle, text: String) -> Result<(), AppError> {
+    crate::notes::save(&app, &text)
+}
+
+#[tauri::command]
+pub fn show_notes(app: AppHandle) -> Result<(), AppError> {
+    crate::notes::show(&app, true)
 }
 
 #[tauri::command]

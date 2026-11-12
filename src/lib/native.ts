@@ -19,6 +19,42 @@ import type {
   AssistantChatTurn,
 } from "../types/models";
 
+export type CredentialProvider = "deepgram" | "cleanup" | "assistant" | "search" | "elevenlabs";
+
+/** An ElevenLabs speech model (see elevenlabs.rs). */
+export interface ElevenModel {
+  id: string;
+  label: string;
+  /** Performs inline audio tags like [laughs]. */
+  audioTags: boolean;
+}
+
+export interface ElevenVoice {
+  voiceId: string;
+  name: string;
+  category: string | null;
+  previewUrl: string | null;
+}
+
+export interface ElevenAccount {
+  tier: string;
+  /** Credits used and allowed this billing period, as ElevenLabs reports them. */
+  used: number;
+  limit: number;
+  resetsAt: number | null;
+  /** VoiceFlow's own count since it started: an estimate. */
+  sessionCharacters: number;
+  sessionRequests: number;
+}
+
+/** A pop-up beside Flow's dock (see reminders.rs). */
+export interface ToastMessage {
+  title: string;
+  body: string;
+  /** What clicking it opens. */
+  action: "planner" | "notes" | null;
+}
+
 /** A day-planner task (see planner.rs). */
 export interface PlannerTask {
   id: string;
@@ -100,6 +136,12 @@ export const defaultSettings: AppSettings = {
   voiceAgentPersonality: "friendly",
   voiceAgentCanAct: true,
   wakeWordEnabled: false,
+  ttsProvider: "deepgram",
+  elevenModel: "eleven_v4_turbo",
+  elevenVoiceId: null,
+  elevenVoiceName: null,
+  elevenExpressive: true,
+  elevenIntensity: "balanced",
   numerals: false,
   storeRawTranscript: true,
   storeNormalizedTranscript: true,
@@ -172,6 +214,9 @@ export const native = {
   plannerSaveTask: (task: PlannerTask) => call<PlannerTask>("planner_save_task", { task }),
   plannerRemoveTask: (id: string) => call<void>("planner_remove_task", { id }),
   showPlanner: () => call<void>("show_planner", { day: null }),
+  notesRead: () => call<string>("notes_read", undefined, ""),
+  notesSave: (text: string) => call<void>("notes_save", { text }),
+  showNotes: () => call<void>("show_notes"),
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),
@@ -185,11 +230,13 @@ export const native = {
     cleanup: false,
     assistant: false,
     search: false,
+    elevenlabs: false,
   }),
-  setCredential: (provider: "deepgram" | "cleanup" | "assistant" | "search", secret: string) =>
-    call<void>("set_provider_credential", { provider, secret }),
-  deleteCredential: (provider: "deepgram" | "cleanup" | "assistant" | "search") =>
-    call<void>("delete_provider_credential", { provider }),
+  setCredential: (provider: CredentialProvider, secret: string) => call<void>("set_provider_credential", { provider, secret }),
+  deleteCredential: (provider: CredentialProvider) => call<void>("delete_provider_credential", { provider }),
+  elevenlabsModels: () => call<ElevenModel[]>("elevenlabs_models", undefined, []),
+  elevenlabsVoices: () => call<ElevenVoice[]>("elevenlabs_voices"),
+  elevenlabsAccount: () => call<ElevenAccount>("elevenlabs_account"),
   microphones: () => call<string[]>("list_microphones", undefined, ["System default microphone"]),
   dictionary: () => call<DictionaryEntry[]>("list_dictionary_entries", undefined, []),
   saveDictionaryEntry: (id: string | null, entry: DictionaryEntryInput) => call<DictionaryEntry>("save_dictionary_entry", { id, entry }),
@@ -251,6 +298,10 @@ export const events = {
     isTauri()
       ? listen<{ id: string; action: string; arguments: string }>("whiteboard-request", ({ payload }) => handler(payload))
       : Promise.resolve(() => undefined),
+  notesChanged: (handler: () => void): Promise<UnlistenFn> =>
+    isTauri() ? listen("notes-changed", () => handler()) : Promise.resolve(() => undefined),
+  toastShow: (handler: (toast: ToastMessage) => void): Promise<UnlistenFn> =>
+    isTauri() ? listen<ToastMessage>("toast-show", ({ payload }) => handler(payload)) : Promise.resolve(() => undefined),
   plannerChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("planner-changed", () => handler()) : Promise.resolve(() => undefined),
   plannerShowDay: (handler: (day: string) => void): Promise<UnlistenFn> =>

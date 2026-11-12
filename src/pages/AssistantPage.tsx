@@ -1,4 +1,4 @@
-import { AudioLines, CalendarDays, History, PenLine, MessageSquarePlus, Monitor, Send, Trash2, X } from "lucide-react";
+import { AudioLines, CalendarDays, History, NotebookPen, PenLine, MessageSquarePlus, Monitor, Send, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../components/common/Button";
 import { PageTabs } from "../components/common/PageTabs";
@@ -9,7 +9,8 @@ import { SettingsRow, SettingsSection } from "../components/fluent/SettingsRow";
 import { ToggleSwitch } from "../components/fluent/ToggleSwitch";
 import { MiniMarkdown } from "../lib/miniMarkdown";
 import { defaultSettings, events, native } from "../lib/native";
-import { ASSISTANT_VOICES, VOICE_AGENT_VOICES, speak } from "../lib/speech";
+import { ASSISTANT_VOICES, speak } from "../lib/speech";
+import { VoiceProviderSettings } from "../agent/VoiceProviderSettings";
 import type { AppSettings, AssistantChatSummary, AssistantConversationTurn, CredentialStatus, ScreenContext } from "../types/models";
 
 type Tab = "chat" | "saved";
@@ -33,7 +34,7 @@ const ASSISTANT_TABS = [
 
 export function AssistantPage() {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
-  const [credentials, setCredentials] = useState<CredentialStatus>({ deepgram: false, cleanup: false, assistant: false, search: false });
+  const [credentials, setCredentials] = useState<CredentialStatus>({ deepgram: false, cleanup: false, assistant: false, search: false, elevenlabs: false });
   const [section, setSection] = usePageTab(ASSISTANT_TABS);
   const [tab, setTab] = useState<Tab>("chat");
   const [turns, setTurns] = useState<AssistantConversationTurn[]>([]);
@@ -46,8 +47,9 @@ export function AssistantPage() {
   const [chats, setChats] = useState<AssistantChatSummary[]>([]);
   const [chatSearch, setChatSearch] = useState("");
   // Which key is being entered, if any.
-  const [keyDialog, setKeyDialog] = useState<"assistant" | "search" | null>(null);
+  const [keyDialog, setKeyDialog] = useState<"assistant" | "search" | "elevenlabs" | null>(null);
   const [secret, setSecret] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
   const conversation = useRef<HTMLDivElement>(null);
   const requestId = useRef<string | null>(null);
   const streamingRef = useRef("");
@@ -97,11 +99,12 @@ export function AssistantPage() {
     conversation.current?.scrollTo({ top: conversation.current.scrollHeight, behavior: "smooth" });
   }, [turns, streaming]);
 
-  const update = async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    const next = { ...settings, [key]: value };
+  const updateMany = async (changes: Partial<AppSettings>) => {
+    const next = { ...settings, ...changes };
     setSettings(next);
     await native.saveSettings(next);
   };
+  const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => updateMany({ [key]: value } as Partial<AppSettings>);
 
   const attachContext = async () => {
     try {
@@ -163,6 +166,7 @@ export function AssistantPage() {
     if (!secret.trim() || !keyDialog) return;
     await native.setCredential(keyDialog, secret.trim());
     setSecret("");
+    setShowSecret(false);
     setKeyDialog(null);
     setCredentials(await native.credentialStatus());
   };
@@ -216,6 +220,9 @@ export function AssistantPage() {
           </button>
           <button type="button" className="text-button" onClick={() => void native.showPlanner()} title="Your day plan, which Flow can read and change">
             <CalendarDays size={14} aria-hidden="true" /> Planner
+          </button>
+          <button type="button" className="text-button" onClick={() => void native.showNotes()} title="A notepad Flow can add to">
+            <NotebookPen size={14} aria-hidden="true" /> Notes
           </button>
           <Button variant="primary" icon={<AudioLines size={15} />} onClick={() => void native.startVoiceAgent()} title="Spoken back-and-forth conversation · Ctrl+Alt+V">
             Talk out loud
@@ -322,7 +329,7 @@ export function AssistantPage() {
 
       {section === "flow" && (
         <>
-        <SettingsSection title="Personality and voice">
+        <SettingsSection title="Personality">
           <SettingsRow
             label="Personality"
             description="How Flow talks to you. It does the same work in every mode. Takes effect on the next conversation."
@@ -346,31 +353,15 @@ export function AssistantPage() {
               </Button>
             }
           />
-          <SettingsRow
-            label="Voice agent voice"
-            description="Who you hear in a live conversation. Takes effect on the next conversation."
-            action={
-              <select className="settings-combo" aria-label="Voice agent voice" value={settings.voiceAgentVoice} onChange={(event) => void update("voiceAgentVoice", event.target.value)}>
-                {VOICE_AGENT_VOICES.map((voice) => (
-                  <option key={voice.id} value={voice.id}>
-                    {voice.label}
-                  </option>
-                ))}
-              </select>
-            }
-          />
-          <SettingsRow
-            label="Expressivity"
-            description="How animated the voice agent sounds."
-            action={
-              <select className="settings-combo" aria-label="Expressivity" value={settings.voiceAgentExpressivity} onChange={(event) => void update("voiceAgentExpressivity", Number(event.target.value))}>
-                <option value={2}>2 (more animated)</option>
-                <option value={1}>1</option>
-                <option value={0}>0 (default)</option>
-                <option value={-1}>-1</option>
-                <option value={-2}>-2 (calmer)</option>
-              </select>
-            }
+        </SettingsSection>
+        <SettingsSection title="Speaking voice">
+          <VoiceProviderSettings
+            settings={settings}
+            credentials={credentials}
+            update={update}
+            updateMany={updateMany}
+            onAddKey={() => setKeyDialog("elevenlabs")}
+            onRemoveKey={() => void native.deleteCredential("elevenlabs").then(() => native.credentialStatus().then(setCredentials))}
           />
         </SettingsSection>
         <SettingsSection title="What Flow can do">
@@ -480,9 +471,28 @@ export function AssistantPage() {
         </>
       )}
 
-      <ContentDialog open={keyDialog !== null} title={keyDialog === "search" ? "Web search key" : "Assistant API key"} primaryText="Save" primaryDisabled={!secret.trim()} onPrimary={() => void storeKey()} onClose={() => { setKeyDialog(null); setSecret(""); }}>
-        <p>{keyDialog === "search" ? "Your Tavily API key, from tavily.com. It lets Flow search the web." : "Used only for the assistant."} It is never shown again after saving.</p>
-        <input className="settings-input dictionary-quick-add" type="password" aria-label="API key" value={secret} onChange={(event) => setSecret(event.target.value)} />
+      <ContentDialog
+        open={keyDialog !== null}
+        title={keyDialog === "search" ? "Web search key" : keyDialog === "elevenlabs" ? "ElevenLabs API key" : "Assistant API key"}
+        primaryText="Save"
+        primaryDisabled={!secret.trim()}
+        onPrimary={() => void storeKey()}
+        onClose={() => { setKeyDialog(null); setSecret(""); setShowSecret(false); }}
+      >
+        <p>
+          {keyDialog === "search"
+            ? "Your Tavily API key, from tavily.com. It lets Flow search the web."
+            : keyDialog === "elevenlabs"
+              ? "Your ElevenLabs API key. It is only ever sent to ElevenLabs, never to Deepgram."
+              : "Used only for the assistant."}{" "}
+          It is never shown again after saving.
+        </p>
+        <span className="voice-picker">
+          <input className="settings-input dictionary-quick-add" type={showSecret ? "text" : "password"} autoComplete="off" spellCheck={false} aria-label="API key" value={secret} onChange={(event) => setSecret(event.target.value)} />
+          <Button variant="secondary" onClick={() => setShowSecret((shown) => !shown)}>
+            {showSecret ? "Hide" : "Show"}
+          </Button>
+        </span>
       </ContentDialog>
     </div>
   );

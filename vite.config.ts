@@ -8,6 +8,10 @@ export default defineConfig({
   server: {
     strictPort: true,
     host: "127.0.0.1",
+    // Rust's build output (src-tauri/target, tens of thousands of files) is
+    // rewritten on every cargo build; watching it stalled page loads for
+    // ~30 s at `tauri dev` startup.
+    watch: { ignored: ["**/src-tauri/**"] },
   },
   build: {
     sourcemap: false,

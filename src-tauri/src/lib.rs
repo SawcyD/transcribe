@@ -13,9 +13,12 @@ mod errors;
 mod sound;
 mod tts;
 mod voice_agent;
+mod elevenlabs;
 mod launcher;
+mod notes;
 mod personality;
 mod planner;
+mod reminders;
 mod profile;
 mod wake_word;
 mod insertion;
@@ -53,7 +56,7 @@ pub fn run() {
             tauri_plugin_window_state::Builder::default()
                 // Floating windows are positioned by VoiceFlow and start hidden;
                 // restoring them would reopen e.g. the voice-agent dock at launch.
-                .with_denylist(&["overlay", "assistant", "agent"])
+                .with_denylist(&["overlay", "assistant", "agent", "toast"])
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
@@ -83,6 +86,7 @@ pub fn run() {
             let settings = database.load_settings()?;
             app.manage(AppState::new(database, settings));
             wake_word::spawn(app.handle().clone());
+            reminders::spawn(app.handle().clone());
             tauri::async_runtime::spawn(dictation::warm_up_transcription(app.handle().clone()));
             setup_tray(app)?;
             watch_tray_state(app);
@@ -246,7 +250,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             // The whiteboard and planner hide instead of closing, so Flow can
             // reopen them and nothing is lost.
-            if matches!(window.label(), "whiteboard" | "planner") {
+            if matches!(window.label(), "whiteboard" | "planner" | "notes") {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
@@ -300,6 +304,9 @@ pub fn run() {
             commands::set_provider_credential,
             commands::delete_provider_credential,
             commands::credential_status,
+            commands::elevenlabs_models,
+            commands::elevenlabs_voices,
+            commands::elevenlabs_account,
             commands::list_microphones,
             commands::copy_text,
             commands::paste_transcript,
@@ -318,6 +325,9 @@ pub fn run() {
             commands::planner_save_task,
             commands::planner_remove_task,
             commands::show_planner,
+            commands::notes_read,
+            commands::notes_save,
+            commands::show_notes,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

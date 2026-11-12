@@ -7,6 +7,8 @@ pub enum CredentialKind {
     Assistant,
     /// Tavily, for the voice agent's web search.
     Search,
+    /// ElevenLabs, when it is the voice agent's speaker.
+    ElevenLabs,
 }
 
 impl CredentialKind {
@@ -16,6 +18,7 @@ impl CredentialKind {
             "cleanup" => Ok(Self::Cleanup),
             "assistant" => Ok(Self::Assistant),
             "search" => Ok(Self::Search),
+            "elevenlabs" => Ok(Self::ElevenLabs),
             _ => Err(AppError::Configuration(
                 "unknown credential provider".into(),
             )),
@@ -27,6 +30,7 @@ impl CredentialKind {
             Self::Cleanup => "cleanup-api-key",
             Self::Assistant => "assistant-api-key",
             Self::Search => "search-api-key",
+            Self::ElevenLabs => "elevenlabs-api-key",
         }
     }
 }

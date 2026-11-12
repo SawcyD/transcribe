@@ -154,6 +154,13 @@ export interface AppSettings {
   voiceAgentPersonality: "friendly" | "smug" | "professional" | "hype" | "blunt" | "mentor";
   voiceAgentCanAct: boolean;
   wakeWordEnabled: boolean;
+  /** Who speaks the voice agent's replies. Listening is always Deepgram. */
+  ttsProvider: "deepgram" | "elevenlabs";
+  elevenModel: string;
+  elevenVoiceId: string | null;
+  elevenVoiceName: string | null;
+  elevenExpressive: boolean;
+  elevenIntensity: "subtle" | "balanced" | "expressive";
   numerals: boolean;
   storeRawTranscript: boolean;
   storeNormalizedTranscript: boolean;
@@ -199,6 +206,7 @@ export interface CredentialStatus {
   cleanup: boolean;
   assistant: boolean;
   search: boolean;
+  elevenlabs: boolean;
 }
 
 export interface AssistantStateEvent { requestId: string; state: "thinking" | "streaming" | "completed" | "error"; message?: string; }

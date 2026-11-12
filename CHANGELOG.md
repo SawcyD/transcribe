@@ -4,6 +4,13 @@ Each `## vX.Y.Z` section is published as that version's GitHub release notes
 and shown in VoiceFlow's "Update available" dialog, so write it for users:
 what changed for them, not how it was built.
 
+## Unreleased
+
+### New
+- **ElevenLabs voices for Flow:** in Assistant, Flow voice agent, Speaking voice, switch from Deepgram to ElevenLabs, add your own ElevenLabs key, and pick any voice on your account (with a preview). Listening still uses Deepgram, and your Deepgram voice settings are kept for when you switch back.
+- **Expressive speech:** with ElevenLabs' expressive models, Flow can laugh, sigh or whisper where it fits. Choose how often: subtle, balanced or expressive. The cues never show in the transcript.
+- **Test connection** shows your ElevenLabs plan and credits used, plus roughly how much VoiceFlow has sent.
+
 ## v2.0.0
 
 **Meet Flow.** VoiceFlow's voice assistant now has a name, a face and a lot more it can do. Say **"Hey Flow"** (or press **Ctrl+Alt+V**) and a glowing orb rises from the taskbar to talk with you.

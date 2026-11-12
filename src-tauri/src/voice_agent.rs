@@ -8,7 +8,13 @@
 //! interruptions (meant for headphones), the mic is replaced with silence
 //! while the agent is talking.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -126,6 +132,79 @@ impl AgentHandle {
     }
 }
 
+/// Speaks the agent's lines through ElevenLabs instead of Deepgram's own
+/// voice, one line at a time, in order. Audio comes back tagged with the
+/// generation it belongs to, so lines cancelled by an interruption are
+/// dropped even if some of their audio is already on its way.
+struct ExternalVoice {
+    lines: mpsc::UnboundedSender<(u64, String)>,
+    generation: Arc<AtomicU64>,
+    /// Lines queued or being spoken.
+    pending: Arc<AtomicUsize>,
+    worker: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// A piece of ElevenLabs audio, or why a line couldn't be spoken.
+type ExternalAudio = (u64, Result<Vec<u8>, String>);
+
+impl ExternalVoice {
+    fn start(voice_id: String, model: &'static crate::elevenlabs::Model, audio: mpsc::UnboundedSender<ExternalAudio>) -> Self {
+        let (lines, mut queue) = mpsc::unbounded_channel::<(u64, String)>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (current, busy) = (generation.clone(), pending.clone());
+        let worker = tauri::async_runtime::spawn(async move {
+            while let Some((line_generation, text)) = queue.recv().await {
+                if current.load(Ordering::SeqCst) == line_generation {
+                    let line = crate::elevenlabs::Line { text, voice_id: voice_id.clone(), model };
+                    let result = crate::elevenlabs::speak(&line, OUTPUT_RATE, |bytes| {
+                        current.load(Ordering::SeqCst) == line_generation && audio.send((line_generation, Ok(bytes))).is_ok()
+                    })
+                    .await;
+                    if let Err(error) = result {
+                        let _ = audio.send((line_generation, Err(error.to_string())));
+                    }
+                }
+                busy.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Self { lines, generation, pending, worker }
+    }
+
+    fn say(&self, text: String) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.lines.send((self.generation.load(Ordering::SeqCst), text)).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Drops everything queued or playing, for when the user cuts in.
+    fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    fn busy(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for ExternalVoice {
+    fn drop(&mut self) {
+        self.cancel();
+        self.worker.abort();
+    }
+}
+
+/// The ElevenLabs voice the user picked, if ElevenLabs is the speaker.
+struct ElevenChoice {
+    voice_id: String,
+    model: &'static crate::elevenlabs::Model,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentStateEvent {
@@ -221,6 +300,27 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
         .map_err(|error| AppError::Credential(error.to_string()))?
         .inspect_err(|error| fail_start(app, error.to_string()))?;
 
+    let eleven = if settings.tts_provider == "elevenlabs" {
+        let has_key = tokio::task::spawn_blocking(|| security::exists(CredentialKind::ElevenLabs)).await.unwrap_or(false);
+        let Some(voice_id) = settings.eleven_voice_id.clone().filter(|id| !id.is_empty()) else {
+            let message = "Pick an ElevenLabs voice in Assistant, Flow voice agent, or switch back to Deepgram.".to_owned();
+            fail_start(app, message.clone());
+            return Err(AppError::Configuration(message));
+        };
+        if !has_key {
+            let message = "Add your ElevenLabs API key in Assistant, Flow voice agent, or switch back to Deepgram.".to_owned();
+            fail_start(app, message.clone());
+            return Err(AppError::Credential(message));
+        }
+        Some(ElevenChoice { voice_id, model: crate::elevenlabs::model(&settings.eleven_model) })
+    } else {
+        None
+    };
+    let audio_tags = eleven
+        .as_ref()
+        .filter(|choice| choice.model.audio_tags && settings.eleven_expressive)
+        .map(|_| settings.eleven_intensity.as_str());
+
     let memory = if settings.assistant_remember_chats {
         recent_memory(state)
     } else {
@@ -239,6 +339,7 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
         can_see_screen: settings.assistant_allow_screen_context,
         can_act: settings.voice_agent_can_act,
         can_search,
+        audio_tags,
     });
 
     let mut request = AGENT_URL
@@ -314,6 +415,7 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
             stop_receiver,
             typed_receiver,
             settings,
+            eleven,
         )
         .await;
         drop(capture.stop());
@@ -342,7 +444,16 @@ async fn run(
     mut stop: oneshot::Receiver<()>,
     mut typed: mpsc::UnboundedReceiver<String>,
     settings: crate::models::AppSettings,
+    eleven: Option<ElevenChoice>,
 ) -> Result<(), AppError> {
+    // ElevenLabs audio arrives here; Deepgram's own audio is then ignored.
+    let (external_audio, mut external_pieces) = mpsc::unbounded_channel::<ExternalAudio>();
+    let mut external = eleven.map(|choice| ExternalVoice::start(choice.voice_id, choice.model, external_audio.clone()));
+    drop(external_audio);
+    // ElevenLabs is still talking after Deepgram says its audio is done.
+    let mut speaking_externally = false;
+    // Set once the goodbye has been sent: hang up when it has finished playing.
+    let mut closing = false;
     let interruptible = settings.voice_agent_interruptible;
     let remember = settings.assistant_remember_chats;
     let mut gate = SpeechGate::new(settings.noise_floor_db);
@@ -385,6 +496,7 @@ async fn run(
             Some(text) = typed.recv() => {
                 // Like speaking over it: stop talking and take the new message.
                 player.clear();
+                if let Some(external) = &external { external.cancel(); }
                 let _ = app.emit("agent-transcript", AgentTranscriptEvent { role: "user".into(), content: text.clone() });
                 transcript.add("user", &text);
                 let message = serde_json::json!({ "type": "InjectUserMessage", "content": text });
@@ -403,14 +515,55 @@ async fn run(
             }
             _ = level_tick.tick() => {
                 let _ = app.emit("agent-level", player.level());
+                let external_busy = external.as_ref().is_some_and(ExternalVoice::busy);
+                if speaking_externally && !external_busy && !player.is_playing() {
+                    speaking_externally = false;
+                    emit_state(app, "listening", None);
+                }
+                // The goodbye has finished playing.
+                if closing && !external_busy && !player.is_playing() {
+                    let _ = socket.close(None).await;
+                    return Ok(());
+                }
                 if hang_up_by.is_some_and(|by| Instant::now() > by) {
                     let _ = socket.close(None).await;
                     return Ok(());
                 }
             }
+            Some((generation, piece)) = external_pieces.recv() => {
+                let Some(voice) = &external else { continue };
+                if !voice.is_current(generation) { continue; }
+                match piece {
+                    Ok(bytes) => {
+                        player.push_pcm16(&bytes);
+                        last_agent_audio = Some(Instant::now());
+                        if !speaking_externally {
+                            speaking_externally = true;
+                            emit_state(app, "speaking", None);
+                        }
+                    }
+                    Err(error) => {
+                        // Keep the call going on Deepgram's voice (already part of
+                        // the conversation, so no extra provider), and say why.
+                        log::warn!("ElevenLabs speech failed: {error}");
+                        external = None;
+                        let _ = app.emit("agent-transcript", AgentTranscriptEvent {
+                            role: "notice".into(),
+                            content: format!("{error} Switched to the Deepgram voice for this call."),
+                        });
+                        let plain = serde_json::json!({ "type": "UpdatePrompt", "prompt": "From now on, never write audio tags in square brackets." });
+                        socket
+                            .send(Message::Text(plain.to_string().into()))
+                            .await
+                            .map_err(|error| AppError::Transcription(error.to_string()))?;
+                    }
+                }
+            }
             message = socket.next() => {
                 let Some(message) = message else { return Ok(()) };
                 match message.map_err(|error| AppError::Transcription(error.to_string()))? {
+                    // With ElevenLabs speaking, Deepgram's own audio isn't played.
+                    Message::Binary(_) if external.is_some() => {}
                     Message::Binary(bytes) => {
                         player.push_pcm16(&bytes);
                         last_agent_audio = Some(Instant::now());
@@ -418,10 +571,21 @@ async fn run(
                     Message::Text(text) => {
                         let Ok(event) = serde_json::from_str::<ServerEvent>(&text) else { continue };
                         match event.kind.as_str() {
-                            "SettingsApplied" => emit_state(app, "listening", None),
+                            "SettingsApplied" => {
+                                emit_state(app, "listening", None);
+                                // Flow says hello in its own words (see personality.rs).
+                                // The cue's echo is hidden like a typed message's.
+                                let cue = serde_json::json!({ "type": "InjectUserMessage", "content": crate::personality::GREETING_CUE });
+                                last_typed = Some(crate::personality::GREETING_CUE.to_owned());
+                                socket
+                                    .send(Message::Text(cue.to_string().into()))
+                                    .await
+                                    .map_err(|error| AppError::Transcription(error.to_string()))?;
+                            }
                             "UserStartedSpeaking" => {
                                 // Barge-in: stop talking when the user starts.
                                 player.clear();
+                                if let Some(external) = &external { external.cancel(); }
                                 emit_state(app, "listening", None);
                             }
                             "AgentThinking" => emit_state(app, "thinking", None),
@@ -450,19 +614,17 @@ async fn run(
                                 }
                             }
                             "AgentStartedSpeaking" => emit_state(app, "speaking", None),
-                            "AgentAudioDone" if hang_up_by.is_some() => {
-                                // Let the goodbye finish playing, then hang up.
-                                let until = Instant::now() + Duration::from_secs(6);
-                                while player.is_playing() && Instant::now() < until {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                                let _ = socket.close(None).await;
-                                return Ok(());
-                            }
-                            "AgentAudioDone" => emit_state(app, "listening", None),
+                            // Let the goodbye finish playing, then hang up (see the level tick).
+                            "AgentAudioDone" if hang_up_by.is_some() => closing = true,
+                            "AgentAudioDone" if external.is_none() => emit_state(app, "listening", None),
                             "ConversationText" => {
                                 let role = event.role.unwrap_or_default();
-                                let content = event.content.unwrap_or_default();
+                                let spoken = event.content.unwrap_or_default();
+                                if role != "user" {
+                                    if let Some(external) = &external { external.say(spoken.clone()); }
+                                }
+                                // Audio tags are for the voice, not the transcript.
+                                let content = crate::elevenlabs::strip_tags(&spoken);
                                 if content.trim().is_empty() { continue; }
                                 if role == "user" && last_typed.as_deref().is_some_and(|typed| typed.trim() == content.trim()) {
                                     last_typed = None;
@@ -568,6 +730,22 @@ async fn run_tool(app: &AppHandle, settings: &crate::models::AppSettings, name: 
             Err(error) => format!("Couldn't add that image: {error}"),
         },
         "remember" => crate::profile::remember(app, &argument("fact")),
+        "add_note" => match crate::notes::append(app, &argument("text")) {
+            Ok(()) => {
+                let _ = crate::notes::show(app, false);
+                "Added to the notepad.".into()
+            }
+            Err(error) => format!("Couldn't add the note: {error}"),
+        },
+        "read_notes" => match crate::notes::read(app) {
+            Ok(text) if text.trim().is_empty() => "The notepad is empty.".into(),
+            // The end is the newest; keep the reply small.
+            Ok(text) => {
+                let chars: Vec<char> = text.chars().collect();
+                chars[chars.len().saturating_sub(4_000)..].iter().collect()
+            }
+            Err(error) => format!("Couldn't read the notepad: {error}"),
+        },
         "show_plan" => {
             let day = Some(argument("day")).filter(|day| !day.is_empty()).unwrap_or_else(crate::planner::today);
             let _ = crate::planner::show(app, &day);
@@ -632,17 +810,24 @@ pub(crate) struct AgentSetup<'a> {
     pub can_see_screen: bool,
     pub can_act: bool,
     pub can_search: bool,
+    /// Expression intensity, when the voice performs audio tags like [laughs].
+    pub audio_tags: Option<&'a str>,
 }
 
+/// The default rule for writing speech: no stage directions, because a plain
+/// voice would read them out.
+const PLAIN_SPEECH: &str = "Everything you write is spoken aloud, so never write stage directions, actions or sound effects such as *sigh*, (laughs) or [pause]: they would be read out as words. Show feeling through what you say instead, like \"Ugh. Fine.\" or \"Ha, nice.\"";
+
 pub(crate) fn agent_settings(setup: &AgentSetup) -> serde_json::Value {
-    let AgentSetup { voice, expressivity, personality, profile, memory, can_see_screen, can_act, can_search } = *setup;
-    let personality = crate::personality::get(personality);
+    let AgentSetup { voice, expressivity, personality, profile, memory, can_see_screen, can_act, can_search, audio_tags } = *setup;
     let voice = if voice.starts_with("flux-") { voice } else { DEFAULT_VOICE };
     let mut prompt = String::from(
-        "Your name is Flow. You are VoiceFlow's voice assistant, talking with the user out loud. Keep replies short and conversational: one to three sentences, no lists, no Markdown, no code blocks, nothing that only makes sense when read. Everything you write is spoken aloud, so never write stage directions, actions or sound effects such as *sigh*, (laughs) or [pause]: they would be read out as words. Show feeling through what you say instead, like \"Ugh. Fine.\" or \"Ha, nice.\" When the user says goodbye or wants to stop, call end_conversation. Ask a short follow-up question when it helps. If you don't know something, say so. Match the user's energy: upbeat when they're excited, gentle when they're down.
+        "Your name is Flow. You are VoiceFlow's voice assistant, talking with the user out loud. Keep replies short and conversational: one to three sentences, no lists, no Markdown, no code blocks, nothing that only makes sense when read. {speech} When the user says goodbye or wants to stop, call end_conversation. Ask a short follow-up question when it helps. If you don't know something, say so. Match the user's energy: upbeat when they're excited, gentle when they're down.
 
 If the user asks for a mock interview, interview prep or interview mode, become the interviewer. First ask what role and company it's for and which kind they want (behavioral, technical, or both) unless they already said. With no preference, start with behavioral questions. Ask exactly one question at a time and wait for the full answer. Follow up on vague answers the way a real interviewer would. For technical questions, state the problem clearly, let them think out loud, and give a small hint only if they are stuck or ask. Don't give feedback after each answer unless they ask. Stay in the interviewer role until they say they're done, then give brief, honest feedback: what was strong, what to improve, and one concrete thing to practice.",
     );
+    let speech = audio_tags.map_or_else(|| PLAIN_SPEECH.to_owned(), crate::elevenlabs::tag_instructions);
+    prompt = prompt.replacen("{speech}", &speech, 1);
     if can_see_screen {
         prompt.push_str("\n\nYou can see the user's screen with the look_at_screen tool. Use it when they ask about what they're working on or what's on screen. In a technical interview, use it to read their code when they say they're done, ask for a hint, or ask you to check it. Say a few words first, like \"let me take a look\", because it takes a few seconds.");
     }
@@ -660,16 +845,15 @@ If the user asks for a mock interview, interview prep or interview mode, become 
         now.format("%Y-%m-%d"),
         now.format("%-I:%M %p")
     ));
+    prompt.push_str("\n\nThe user has a notepad. When they say to note, jot or write something down, call add_note with it cleaned up into a short line, keeping code exactly as said, then confirm in a few words. Call read_notes when they ask what they noted. Notes are for things to look at later; remember is for lasting facts about the user. Timed tasks go in the plan, and the user gets a pop-up when each one's time comes.");
     prompt.push_str("\n\nWhen the user asks you to remember something about them, or tells you a lasting preference, save it with remember so you know it next time. Keep each one to a short sentence.");
     for section in [profile, memory].into_iter().flatten() {
         prompt.push_str("\n\n");
         prompt.push_str(section);
     }
     // Last, so the chosen personality sets the tone over the defaults above.
-    if !personality.tone.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(personality.tone);
-    }
+    prompt.push_str("\n\n");
+    prompt.push_str(&crate::personality::prompt_section(personality, audio_tags.is_some()));
     let mut settings = serde_json::json!({
         "type": "Settings",
         "audio": {
@@ -681,12 +865,12 @@ If the user asks for a mock interview, interview prep or interview mode, become 
             "listen": { "provider": { "type": "deepgram", "model": "nova-3" } },
             "think": {
                 // Not a reasoning model: OpenAI rejects tools combined with reasoning (gpt-5.x) on this API.
-                "provider": { "type": "open_ai", "model": "gpt-4.1", "temperature": 0.7 },
+                // A little warmer than default, so characters vary their lines.
+                "provider": { "type": "open_ai", "model": "gpt-4.1", "temperature": 0.8 },
                 "prompt": prompt
             },
             // Flux voices need version v2 and raw linear16 output (set above).
-            "speak": { "provider": { "type": "deepgram", "version": "v2", "model": voice, "expressivity": expressivity.clamp(-2, 2) } },
-            "greeting": personality.greeting
+            "speak": { "provider": { "type": "deepgram", "version": "v2", "model": voice, "expressivity": expressivity.clamp(-2, 2) } }
         }
     });
     let string = |description: &str| serde_json::json!({ "type": "string", "description": description });
@@ -744,6 +928,12 @@ If the user asks for a mock interview, interview prep or interview mode, become 
         }
     }));
     tools.push(tool("remove_task", "Take a task off the plan. Only when the user asks to remove or cancel it.", "id", "The task's id"));
+    tools.push(tool("add_note", "Add a note to the user's notepad, as a short clean line (or a code snippet). Use when they say note, jot or write this down.", "text", "The note"));
+    tools.push(serde_json::json!({
+        "name": "read_notes",
+        "description": "Read the user's notepad, newest notes last.",
+        "parameters": { "type": "object", "properties": {} }
+    }));
     tools.push(tool("remember", "Save a short fact or preference about the user to their flow.md profile, so you know it in future conversations.", "fact", "One sentence, for example: Prefers TypeScript and Rust for code"));
     tools.push(serde_json::json!({
         "name": "read_whiteboard",
@@ -801,6 +991,14 @@ fn recent_memory(state: &AppState) -> Option<String> {
     Some(lines)
 }
 
+/// Set once the dock has been placed; after that it stays where the user drags it.
+static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the dock has a position of its own yet (pop-ups sit next to it).
+pub fn dock_was_placed() -> bool {
+    PLACED.load(Ordering::Relaxed)
+}
+
 fn show_dock(app: &AppHandle, overlay_position: &str) {
     let Some(window) = app.get_webview_window("agent") else {
         return;
@@ -812,8 +1010,7 @@ fn show_dock(app: &AppHandle, overlay_position: &str) {
         .or_else(|| window.primary_monitor().ok().flatten());
     // Placed over the recording dock's spot the first time only: after that it
     // stays wherever the user dragged it.
-    static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let first = !PLACED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let first = !PLACED.swap(true, Ordering::Relaxed);
     if let (true, Some(monitor), Ok(size)) = (first, monitor, window.outer_size()) {
         let area = crate::dock_layout::MonitorArea::of(&monitor);
         let (x, y, _) = crate::dock_layout::beside_dock(area, overlay_position, (size.width, size.height), true);
@@ -843,7 +1040,20 @@ mod tests {
             can_see_screen: false,
             can_act: false,
             can_search: false,
+            audio_tags: None,
         }
+    }
+
+    #[test]
+    fn audio_tags_are_asked_for_only_when_the_voice_performs_them() {
+        let prompt = |setup: AgentSetup| agent_settings(&setup)["agent"]["think"]["prompt"].as_str().unwrap().to_owned();
+        let plain = prompt(setup("flux-kit-en"));
+        assert!(plain.contains("never write stage directions"));
+        assert!(!plain.contains("{speech}"));
+        let tagged = prompt(AgentSetup { audio_tags: Some("subtle"), ..setup("flux-kit-en") });
+        assert!(tagged.contains("[laughs]"));
+        assert!(tagged.contains("rarely"));
+        assert!(!tagged.contains("never write stage directions"));
     }
 
     fn chunk(value: i16) -> Vec<u8> {
@@ -898,14 +1108,16 @@ mod tests {
         assert!(prompt.contains("interview prep"));
         assert!(prompt.contains("- Name: Sam"));
         // The personality comes last, so it sets the tone.
-        assert!(prompt.trim_end().ends_with("be kind."));
-        assert_eq!(settings["agent"]["greeting"], "Oh, you again. What is it, boss?");
+        assert!(prompt.contains("Personality: smug"));
+        assert!(prompt.trim_end().ends_with("in small talk."));
+        // No canned greeting: Flow is cued to say hello in character.
+        assert!(settings["agent"]["greeting"].is_null());
         assert_eq!(settings["agent"]["think"]["functions"][0]["name"], "look_at_screen");
         assert_eq!(settings["agent"]["think"]["functions"][1]["name"], "open_app");
         assert_eq!(settings["agent"]["think"]["functions"][1]["parameters"]["required"][0], "name");
         // With screen and actions off, only the whiteboard tools are offered.
         let functions = &agent_settings(&setup("flux-kit-en"))["agent"]["think"]["functions"];
-        assert_eq!(functions.as_array().map(Vec::len), Some(11));
+        assert_eq!(functions.as_array().map(Vec::len), Some(13));
         assert!(!functions.to_string().contains("search_web"));
         assert!(settings["agent"]["think"]["functions"].to_string().contains("search_web"));
         assert_eq!(functions[0]["name"], "draw_on_whiteboard");
