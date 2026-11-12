@@ -87,6 +87,15 @@ export interface JobBoard {
   steps: { text: string; done: boolean }[];
 }
 
+/** Learning mode (see learning.rs): saved topics with sourced roadmaps and graded scenarios. */
+export type ScenarioKind = "troubleshooting" | "applying";
+export interface LearningScore { criterion: string; points: number; note: string }
+export interface LearningAttempt { at: string; kind: ScenarioKind; scores: LearningScore[]; feedback: string }
+export interface LearningStep { title: string; summary: string; sourceTitle: string; sourceUrl: string; attempts: LearningAttempt[] }
+export interface LearningScenario { step: number; kind: ScenarioKind; brief: string; started: string }
+export interface LearningTopic { id: string; title: string; goal: string; updated: string; steps: LearningStep[]; scenario: LearningScenario | null }
+export interface LearningStore { active: string; topics: LearningTopic[]; sources: { title: string; url: string }[] }
+
 export type AgentState = "connecting" | "listening" | "thinking" | "speaking" | "ended" | "error";
 
 export const isTauri = (): boolean => "__TAURI_INTERNALS__" in window;
@@ -242,6 +251,9 @@ export const native = {
   jobsRead: () => call<JobBoard>("jobs_read", undefined, { search: "", cards: [], role: "", steps: [] }),
   openJob: (url: string) => call<void>("open_job", { url }),
   roadmapMark: (step: number, done: boolean) => call<void>("roadmap_mark", { step, done }),
+  learningRead: () => call<LearningStore>("learning_read", undefined, { active: "", topics: [], sources: [] }),
+  learningSelect: (id: string) => call<void>("learning_select", { id }),
+  openLearningSource: (url: string) => call<void>("open_learning_source", { url }),
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),
@@ -327,6 +339,8 @@ export const events = {
     isTauri() ? listen("notes-changed", () => handler()) : Promise.resolve(() => undefined),
   jobsChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("jobs-changed", () => handler()) : Promise.resolve(() => undefined),
+  learningChanged: (handler: () => void): Promise<UnlistenFn> =>
+    isTauri() ? listen("learning-changed", () => handler()) : Promise.resolve(() => undefined),
   toastShow: (handler: (toast: ToastMessage) => void): Promise<UnlistenFn> =>
     isTauri() ? listen<ToastMessage>("toast-show", ({ payload }) => handler(payload)) : Promise.resolve(() => undefined),
   plannerChanged: (handler: () => void): Promise<UnlistenFn> =>

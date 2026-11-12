@@ -16,6 +16,7 @@ mod voice_agent;
 mod elevenlabs;
 mod launcher;
 mod jobs;
+mod learning;
 mod notes;
 mod resume;
 mod personality;
@@ -252,7 +253,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             // The whiteboard and planner hide instead of closing, so Flow can
             // reopen them and nothing is lost.
-            if matches!(window.label(), "whiteboard" | "planner" | "notes" | "jobs" | "roadmap") {
+            if matches!(window.label(), "whiteboard" | "planner" | "notes" | "jobs" | "roadmap" | "learning") {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
@@ -336,6 +337,9 @@ pub fn run() {
             commands::jobs_read,
             commands::open_job,
             commands::roadmap_mark,
+            commands::learning_read,
+            commands::learning_select,
+            commands::open_learning_source,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

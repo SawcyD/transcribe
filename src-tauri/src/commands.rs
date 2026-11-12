@@ -508,6 +508,34 @@ pub fn roadmap_mark(app: AppHandle, step: usize, done: bool) -> Result<(), AppEr
 }
 
 #[tauri::command]
+pub fn learning_read(app: AppHandle) -> Result<crate::learning::Learning, AppError> {
+    crate::learning::read(&app)
+}
+
+#[tauri::command]
+pub fn learning_select(app: AppHandle, id: String) -> Result<(), AppError> {
+    crate::learning::update(&app, |learning| {
+        if !learning.topics.iter().any(|topic| topic.id == id) {
+            return Err("that topic isn't saved".into());
+        }
+        learning.active = id;
+        Ok(())
+    })
+    .map_err(AppError::Configuration)
+}
+
+/// Opens a roadmap step's source; only addresses that are on a saved roadmap.
+#[tauri::command]
+pub fn open_learning_source(app: AppHandle, url: String) -> Result<(), AppError> {
+    let learning = crate::learning::read(&app)?;
+    if !learning.topics.iter().flat_map(|topic| &topic.steps).any(|step| step.source_url == url) {
+        return Err(AppError::Configuration("that page isn't on a learning roadmap".into()));
+    }
+    crate::launcher::open_url(&url);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn show_planner(app: AppHandle, day: Option<String>) -> Result<(), AppError> {
     crate::planner::show(&app, &day.unwrap_or_else(crate::planner::today))
 }

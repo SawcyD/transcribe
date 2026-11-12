@@ -723,6 +723,9 @@ async fn run_tool(app: &AppHandle, settings: &crate::models::AppSettings, chat_i
     let raw = arguments;
     let arguments: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
     let argument = |key: &str| arguments[key].as_str().unwrap_or_default().to_owned();
+    if let Some(reply) = crate::learning::run(app, name, &arguments).await {
+        return reply;
+    }
     match name {
         "look_at_screen" if settings.assistant_allow_screen_context => {
             let question = Some(argument("question")).filter(|question| !question.is_empty());
@@ -975,6 +978,8 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     prompt.push_str(&crate::resume::prompt_section(has_resume));
     prompt.push_str("\n\n");
     prompt.push_str(crate::jobs::PROMPT);
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::learning::PROMPT);
     for section in [profile, memory].into_iter().flatten() {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -1161,6 +1166,7 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     if can_search {
         tools.push(tool("search_web", "Search the web. Returns a short summary and the top results with their links.", "query", "What to search for"));
     }
+    tools.extend(crate::learning::tools(can_search));
     settings["agent"]["think"]["functions"] = tools.into();
     settings
 }
@@ -1309,7 +1315,10 @@ mod tests {
         assert_eq!(settings["agent"]["think"]["functions"][1]["parameters"]["required"][0], "name");
         // With screen and actions off, only the whiteboard tools are offered.
         let functions = &agent_settings(&setup("flux-kit-en"))["agent"]["think"]["functions"];
-        assert_eq!(functions.as_array().map(Vec::len), Some(20));
+        assert_eq!(functions.as_array().map(Vec::len), Some(24));
+        assert!(prompt.contains("You run learning mode"));
+        assert!(!functions.to_string().contains("\"name\":\"find_sources\""));
+        assert!(settings["agent"]["think"]["functions"].to_string().contains("\"name\":\"find_sources\""));
         for name in ["open_job_cards", "find_jobs", "show_roadmap", "mark_roadmap_step"] {
             assert!(functions.to_string().contains(&format!("\"{name}\"")), "{name} missing");
         }
