@@ -443,6 +443,21 @@ pub fn open_flow_profile(app: AppHandle) -> Result<(), AppError> {
 }
 
 #[tauri::command]
+pub fn resume_read(app: AppHandle) -> Result<Option<String>, AppError> {
+    crate::resume::read(&app)
+}
+
+#[tauri::command]
+pub fn resume_save(app: AppHandle, text: String) -> Result<(), AppError> {
+    crate::resume::save(&app, &text)
+}
+
+#[tauri::command]
+pub fn resume_remove(app: AppHandle) -> Result<(), AppError> {
+    crate::resume::remove(&app)
+}
+
+#[tauri::command]
 pub fn planner_tasks(app: AppHandle) -> Result<Vec<crate::planner::Task>, AppError> {
     crate::planner::all(&app)
 }

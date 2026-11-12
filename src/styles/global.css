@@ -183,6 +183,7 @@ p, li, blockquote { text-wrap: pretty; }
 
 .settings-input { min-width: 180px; height: 30px; padding: 0 8px; color: var(--ink); background: var(--control-fill); border: 1px solid var(--divider); border-radius: var(--corner-control); outline: 0; font-size: 12px; }
 .settings-input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.resume-input { display: block; width: min(560px, 100%); height: 300px; padding: 8px; resize: vertical; line-height: 1.45; font-family: inherit; }
 .numeric-field { display: inline-flex; align-items: center; gap: 6px; }
 .numeric-field input { width: 84px; height: 30px; padding: 0 8px; color: var(--ink); background: var(--control-fill); border: 1px solid var(--divider); border-radius: var(--corner-control); outline: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
 .numeric-field input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }

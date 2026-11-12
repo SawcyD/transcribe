@@ -16,6 +16,7 @@ mod voice_agent;
 mod elevenlabs;
 mod launcher;
 mod notes;
+mod resume;
 mod personality;
 mod planner;
 mod reminders;
@@ -325,6 +326,9 @@ pub fn run() {
             commands::planner_save_task,
             commands::planner_remove_task,
             commands::show_planner,
+            commands::resume_read,
+            commands::resume_save,
+            commands::resume_remove,
             commands::notes_read,
             commands::notes_save,
             commands::show_notes,

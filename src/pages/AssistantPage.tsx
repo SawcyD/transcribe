@@ -11,6 +11,7 @@ import { MiniMarkdown } from "../lib/miniMarkdown";
 import { defaultSettings, events, native } from "../lib/native";
 import { ASSISTANT_VOICES, speak } from "../lib/speech";
 import { VoiceProviderSettings } from "../agent/VoiceProviderSettings";
+import { ResumeSettings } from "../agent/ResumeSettings";
 import type { AppSettings, AssistantChatSummary, AssistantConversationTurn, CredentialStatus, ScreenContext } from "../types/models";
 
 type Tab = "chat" | "saved";
@@ -353,6 +354,9 @@ export function AssistantPage() {
               </Button>
             }
           />
+        </SettingsSection>
+        <SettingsSection title="Job coach">
+          <ResumeSettings />
         </SettingsSection>
         <SettingsSection title="Speaking voice">
           <VoiceProviderSettings
