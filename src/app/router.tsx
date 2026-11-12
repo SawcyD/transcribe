@@ -11,6 +11,8 @@ const AssistantDrawer = lazy(() => import("../assistant/AssistantDrawer").then((
 const AgentDock = lazy(() => import("../agent/AgentDock").then((m) => ({ default: m.AgentDock })));
 const Whiteboard = lazy(() => import("../whiteboard/Whiteboard").then((m) => ({ default: m.Whiteboard })));
 const Notes = lazy(() => import("../notes/Notes").then((m) => ({ default: m.Notes })));
+const JobCards = lazy(() => import("../jobs/Jobs").then((m) => ({ default: m.JobCards })));
+const Roadmap = lazy(() => import("../jobs/Jobs").then((m) => ({ default: m.Roadmap })));
 const Toast = lazy(() => import("../toast/Toast").then((m) => ({ default: m.Toast })));
 const Planner = lazy(() => import("../planner/Planner").then((m) => ({ default: m.Planner })));
 const HomePage = lazy(() => import("../pages/HomePage").then((m) => ({ default: m.HomePage })));
@@ -33,6 +35,8 @@ export function AppRouter() {
           <Route path="/whiteboard" element={<Whiteboard />} />
           <Route path="/planner" element={<Planner />} />
           <Route path="/notes" element={<Notes />} />
+          <Route path="/jobs" element={<JobCards />} />
+          <Route path="/roadmap" element={<Roadmap />} />
           <Route path="/toast" element={<Toast />} />
           <Route element={<AppLayout />}>
             <Route index element={<HomePage />} />

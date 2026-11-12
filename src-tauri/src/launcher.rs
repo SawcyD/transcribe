@@ -72,17 +72,13 @@ pub fn open_url(url: &str) -> String {
     }
 }
 
-/// Searches the web through Tavily and returns a short answer with sources,
-/// as text the agent can read out or put on the whiteboard.
-pub async fn search_web(query: &str) -> String {
+/// Sends one search request to Tavily and returns its JSON reply, or what
+/// went wrong in words the agent can say.
+pub async fn tavily(body: serde_json::Value) -> Result<serde_json::Value, String> {
     use crate::security::{self, CredentialKind};
-    if query.trim().is_empty() {
-        return "There was nothing to search for.".into();
-    }
     let Ok(Ok(key)) = tokio::task::spawn_blocking(|| security::get(CredentialKind::Search)).await else {
-        return "Web search isn't set up. The user can add a Tavily key in the Assistant settings.".into();
+        return Err("Web search isn't set up. The user can add a Tavily key in the Assistant settings.".into());
     };
-    let body = serde_json::json!({ "query": query, "search_depth": "basic", "max_results": 5, "include_answer": true, "include_images": true });
     let response = reqwest::Client::new()
         .post("https://api.tavily.com/search")
         .bearer_auth(key)
@@ -91,9 +87,22 @@ pub async fn search_web(query: &str) -> String {
         .send()
         .await
         .and_then(|response| response.error_for_status());
-    let found: serde_json::Value = match response {
-        Ok(response) => response.json().await.unwrap_or_default(),
-        Err(error) => return format!("The search failed: {}", error.without_url()),
+    match response {
+        Ok(response) => Ok(response.json().await.unwrap_or_default()),
+        Err(error) => Err(format!("The search failed: {}", error.without_url())),
+    }
+}
+
+/// Searches the web through Tavily and returns a short answer with sources,
+/// as text the agent can read out or put on the whiteboard.
+pub async fn search_web(query: &str) -> String {
+    if query.trim().is_empty() {
+        return "There was nothing to search for.".into();
+    }
+    let body = serde_json::json!({ "query": query, "search_depth": "basic", "max_results": 5, "include_answer": true, "include_images": true });
+    let found = match tavily(body).await {
+        Ok(found) => found,
+        Err(problem) => return problem,
     };
     let mut text = String::new();
     if let Some(answer) = found["answer"].as_str().filter(|answer| !answer.is_empty()) {

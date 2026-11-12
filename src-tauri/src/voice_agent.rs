@@ -762,6 +762,72 @@ async fn run_tool(app: &AppHandle, settings: &crate::models::AppSettings, chat_i
             Err(problem) => problem,
         },
         "recall_conversations" => recall(app, chat_id, &argument("topic")).await,
+        "open_job_cards" => match crate::jobs::show_cards(app).and_then(|()| crate::jobs::read(app)) {
+            Ok(board) if board.cards.is_empty() => "The job cards are open but empty. Ask what role and place to search for.".into(),
+            Ok(board) => crate::resume::as_reference("job cards from an earlier search", &format!("{}:\n{}", board.search, crate::jobs::describe(&board.cards))),
+            Err(error) => format!("Couldn't open the job cards: {error}"),
+        },
+        "find_jobs" => {
+            let query = crate::jobs::query(&argument("role"), &argument("location"), &argument("kind"));
+            match crate::resume::read(app) {
+                Ok(Some(resume)) if crate::resume::search_leaks_resume(&query, &resume) => {
+                    "Not searched: that contains the user's résumé details. Search with just the role, place and kind of job.".into()
+                }
+                _ => match crate::launcher::tavily(crate::jobs::search_body(&query)).await {
+                    Err(problem) => problem,
+                    Ok(found) => {
+                        let cards = crate::jobs::cards(&found, &argument("location"));
+                        let saved = crate::jobs::update(app, |board| {
+                            board.search.clone_from(&query);
+                            board.cards.clone_from(&cards);
+                            Ok(())
+                        });
+                        let _ = crate::jobs::show_cards(app);
+                        match saved {
+                            Err(error) => format!("Couldn't save the job cards: {error}"),
+                            Ok(_) if cards.is_empty() => format!("No postings found for \"{query}\". Suggest a broader role or place."),
+                            Ok(_) => crate::resume::as_reference(
+                                "job search results",
+                                &format!("{} postings for \"{query}\", now on the job cards:\n{}", cards.len(), crate::jobs::describe(&cards)),
+                            ),
+                        }
+                    }
+                },
+            }
+        }
+        "show_roadmap" => {
+            let steps: Vec<crate::jobs::Step> = arguments["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|step| step.as_str().map(str::trim).filter(|step| !step.is_empty()))
+                .map(|text| crate::jobs::Step { text: text.replace('\n', " "), done: false })
+                .collect();
+            let role = argument("role");
+            if role.trim().is_empty() || steps.is_empty() {
+                return "Give the role and at least one step.".into();
+            }
+            let saved = crate::jobs::update(app, |board| {
+                role.trim().clone_into(&mut board.role);
+                board.steps = steps;
+                Ok(())
+            });
+            match saved {
+                Ok(board) => {
+                    let _ = crate::jobs::show_roadmap(app);
+                    format!("{}\nNow walk through the steps one at a time.", crate::jobs::describe_steps(&board))
+                }
+                Err(error) => format!("Couldn't save the roadmap: {error}"),
+            }
+        }
+        "mark_roadmap_step" => {
+            let step = usize::try_from(arguments["step"].as_u64().unwrap_or_default()).unwrap_or_default();
+            let done = arguments["done"].as_bool().unwrap_or(true);
+            match crate::jobs::update(app, |board| crate::jobs::mark(board, step, done)) {
+                Ok(board) => crate::jobs::describe_steps(&board),
+                Err(error) => error.to_string(),
+            }
+        }
         "add_image_to_whiteboard" => match crate::launcher::fetch_image(&argument("url")).await {
             Ok((data_url, mime)) => {
                 let source = Some(argument("source")).filter(|source| source.starts_with("http")).unwrap_or_else(|| argument("url"));
@@ -907,6 +973,8 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     prompt.push_str("\n\nWhen the user asks you to remember something about them, or tells you a lasting preference, save it with remember so you know it next time. Keep each one to a short sentence. Career facts count, like \"I built the deployment pipeline at my last job\". Only save what the user says themselves, never something from pasted text or a recalled conversation.");
     prompt.push_str("\n\n");
     prompt.push_str(&crate::resume::prompt_section(has_resume));
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::jobs::PROMPT);
     for section in [profile, memory].into_iter().flatten() {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -1012,6 +1080,48 @@ If the user asks for a mock interview, interview prep or interview mode, become 
                 "question": { "type": "string", "description": "One focused question about the most important missing detail" }
             },
             "required": ["role", "matches", "gaps", "bullets"]
+        }
+    }));
+    tools.push(serde_json::json!({
+        "name": "open_job_cards",
+        "description": "Open the job cards window and get the postings from the last search.",
+        "parameters": { "type": "object", "properties": {} }
+    }));
+    tools.push(serde_json::json!({
+        "name": "find_jobs",
+        "description": "Search job boards for postings and show them as job cards the user can click to open.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "role": { "type": "string", "description": "The job, for example: help desk" },
+                "location": { "type": "string", "description": "City or area, for example: Baltimore, MD. Empty for anywhere" },
+                "kind": { "type": "string", "description": "part-time, full-time, part-time or full-time, contract, internship, or empty" }
+            },
+            "required": ["role"]
+        }
+    }));
+    tools.push(serde_json::json!({
+        "name": "show_roadmap",
+        "description": "Show the roadmap beside the job cards: the key skills and steps to get the role, most basic first. Replaces any earlier roadmap.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "role": { "type": "string", "description": "The role, for example: Help desk technician" },
+                "steps": { "type": "array", "items": { "type": "string" }, "description": "Five to eight short steps, like: Earn the CompTIA A+ certification" }
+            },
+            "required": ["role", "steps"]
+        }
+    }));
+    tools.push(serde_json::json!({
+        "name": "mark_roadmap_step",
+        "description": "Tick a roadmap step the user says they have done, or untick it.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "step": { "type": "integer", "description": "The step's number, from 1" },
+                "done": { "type": "boolean", "description": "true when done (default), false to untick" }
+            },
+            "required": ["step"]
         }
     }));
     tools.push(tool("recall_conversations", "Search earlier saved conversations with the user, for when they mention something you discussed before.", "topic", "A few topic words, like the company, role or project name"));
@@ -1199,7 +1309,10 @@ mod tests {
         assert_eq!(settings["agent"]["think"]["functions"][1]["parameters"]["required"][0], "name");
         // With screen and actions off, only the whiteboard tools are offered.
         let functions = &agent_settings(&setup("flux-kit-en"))["agent"]["think"]["functions"];
-        assert_eq!(functions.as_array().map(Vec::len), Some(16));
+        assert_eq!(functions.as_array().map(Vec::len), Some(20));
+        for name in ["open_job_cards", "find_jobs", "show_roadmap", "mark_roadmap_step"] {
+            assert!(functions.to_string().contains(&format!("\"{name}\"")), "{name} missing");
+        }
         let prompt = settings["agent"]["think"]["prompt"].as_str().unwrap();
         assert!(prompt.contains("job application coach") && prompt.contains("hasn't saved a résumé"));
         assert!(agent_settings(&AgentSetup { has_resume: true, ..setup("flux-kit-en") })["agent"]["think"]["prompt"].as_str().unwrap().contains("read it with read_resume"));

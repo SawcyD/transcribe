@@ -9,6 +9,7 @@ what changed for them, not how it was built.
 ### New
 - **ElevenLabs voices for Flow:** in Assistant, Flow voice agent, Speaking voice, switch from Deepgram to ElevenLabs, add your own ElevenLabs key, and pick any voice on your account (with a preview). Listening still uses Deepgram, and your Deepgram voice settings are kept for when you switch back.
 - **Expressive speech:** with ElevenLabs' expressive models, Flow can laugh, sigh or whisper where it fits. Choose how often: subtle, balanced or expressive. The cues never show in the transcript.
+- **Job cards and roadmap:** say "Hey Flow, find me part-time or full-time help desk jobs in Baltimore" and the postings appear as cards; click one to open it in your browser. Beside them, a roadmap lists the skills and steps for that role, and Flow walks you through it, ticking off what you have already done. Needs a Tavily key for search.
 - **Test connection** shows your ElevenLabs plan and credits used, plus roughly how much VoiceFlow has sent.
 
 ## v2.0.0

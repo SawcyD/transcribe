@@ -119,6 +119,38 @@
         "visible": false
       },
       {
+        "label": "jobs",
+        "title": "VoiceFlow Job Cards",
+        "url": "index.html#/jobs",
+        "width": 400,
+        "height": 560,
+        "minWidth": 320,
+        "minHeight": 300,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      },
+      {
+        "label": "roadmap",
+        "title": "VoiceFlow Roadmap",
+        "url": "index.html#/roadmap",
+        "width": 340,
+        "height": 560,
+        "minWidth": 280,
+        "minHeight": 300,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      },
+      {
         "label": "toast",
         "title": "VoiceFlow Reminder",
         "url": "index.html#/toast",

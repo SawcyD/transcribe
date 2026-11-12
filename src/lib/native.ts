@@ -68,6 +68,25 @@ export interface PlannerTask {
   after: string | null;
 }
 
+/** A job posting Flow found (see jobs.rs). */
+export interface JobCard {
+  title: string;
+  company: string;
+  location: string;
+  /** Full-time, Part-time, Contract, ... or empty. */
+  kind: string;
+  snippet: string;
+  url: string;
+}
+
+/** The job cards and the roadmap for the role searched. */
+export interface JobBoard {
+  search: string;
+  cards: JobCard[];
+  role: string;
+  steps: { text: string; done: boolean }[];
+}
+
 export type AgentState = "connecting" | "listening" | "thinking" | "speaking" | "ended" | "error";
 
 export const isTauri = (): boolean => "__TAURI_INTERNALS__" in window;
@@ -220,6 +239,9 @@ export const native = {
   notesRead: () => call<string>("notes_read", undefined, ""),
   notesSave: (text: string) => call<void>("notes_save", { text }),
   showNotes: () => call<void>("show_notes"),
+  jobsRead: () => call<JobBoard>("jobs_read", undefined, { search: "", cards: [], role: "", steps: [] }),
+  openJob: (url: string) => call<void>("open_job", { url }),
+  roadmapMark: (step: number, done: boolean) => call<void>("roadmap_mark", { step, done }),
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),
@@ -303,6 +325,8 @@ export const events = {
       : Promise.resolve(() => undefined),
   notesChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("notes-changed", () => handler()) : Promise.resolve(() => undefined),
+  jobsChanged: (handler: () => void): Promise<UnlistenFn> =>
+    isTauri() ? listen("jobs-changed", () => handler()) : Promise.resolve(() => undefined),
   toastShow: (handler: (toast: ToastMessage) => void): Promise<UnlistenFn> =>
     isTauri() ? listen<ToastMessage>("toast-show", ({ payload }) => handler(payload)) : Promise.resolve(() => undefined),
   plannerChanged: (handler: () => void): Promise<UnlistenFn> =>

@@ -545,6 +545,21 @@ html:has(.notes), html:has(.notes) body, html:has(.notes) #root { min-width: 0; 
 .notes__close { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; color: var(--ink); background: transparent; border: 0; border-radius: 8px; cursor: pointer; transition: background-color 120ms, transform 120ms cubic-bezier(.2, 0, 0, 1); }
 .notes__close:hover { background: rgb(255 255 255 / .08); }
 .notes__close:active { transform: scale(.94); }
+.jobs__list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0 10px 10px; overflow-y: auto; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.jobs__empty { padding: 14px; color: var(--faint); font-size: 13px; line-height: 1.5; }
+.jobs__card { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 11px 13px; text-align: left; color: var(--ink); font: inherit; background: rgb(255 255 255 / .035); border: 1px solid rgb(255 255 255 / .06); border-radius: 12px; cursor: pointer; transition: background-color 120ms, border-color 120ms, transform 120ms cubic-bezier(.2, 0, 0, 1); }
+.jobs__card:hover, .jobs__card:focus-visible { background: rgb(255 255 255 / .06); border-color: color-mix(in srgb, var(--you) 45%, transparent); outline: none; }
+.jobs__card:active { transform: scale(.99); }
+.jobs__card strong { font-size: 14px; font-weight: 650; }
+.jobs__meta { color: var(--faint); font-size: 12px; }
+.jobs__kind { align-self: flex-start; padding: 1px 8px; font-size: 11px; color: var(--you); background: color-mix(in srgb, var(--you) 14%, transparent); border-radius: 999px; }
+.jobs__snippet { font-size: 12.5px; line-height: 1.45; opacity: .85; }
+.jobs__step { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; font-size: 13.5px; line-height: 1.45; background: rgb(255 255 255 / .035); border: 1px solid rgb(255 255 255 / .06); border-radius: 12px; cursor: pointer; transition: background-color 150ms, border-color 150ms; }
+.jobs__step input { position: absolute; opacity: 0; pointer-events: none; }
+.jobs__step:has(input:focus-visible) { border-color: color-mix(in srgb, var(--you) 45%, transparent); }
+.jobs__tick { flex: none; display: grid; place-items: center; width: 22px; height: 22px; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--faint); border: 1px solid rgb(255 255 255 / .16); border-radius: 50%; transition: background-color 150ms, color 150ms; }
+.jobs__step--done { border-color: color-mix(in srgb, var(--assistant) 35%, transparent); }
+.jobs__step--done .jobs__tick { color: #fff; background: var(--assistant); border-color: transparent; }
 .notes__page { flex: 1 1 auto; min-height: 0; margin: 0 10px 10px; padding: 12px 14px; resize: none; color: var(--ink); font: 13.5px/1.6 "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace; background: rgb(255 255 255 / .035); border: 1px solid rgb(255 255 255 / .06); border-radius: 12px; outline: none; transition: border-color 150ms, background-color 150ms; color-scheme: dark; }
 .notes__page:focus { background: rgb(255 255 255 / .05); border-color: color-mix(in srgb, var(--you) 45%, transparent); }
 .notes__page::placeholder { color: var(--faint); }

@@ -488,6 +488,26 @@ pub fn show_notes(app: AppHandle) -> Result<(), AppError> {
 }
 
 #[tauri::command]
+pub fn jobs_read(app: AppHandle) -> Result<crate::jobs::Board, AppError> {
+    crate::jobs::read(&app)
+}
+
+/// Opens a job card's posting; only addresses that are on the cards.
+#[tauri::command]
+pub fn open_job(app: AppHandle, url: String) -> Result<(), AppError> {
+    if !crate::jobs::read(&app)?.cards.iter().any(|card| card.url == url) {
+        return Err(AppError::Configuration("that posting isn't on the job cards".into()));
+    }
+    crate::launcher::open_url(&url);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn roadmap_mark(app: AppHandle, step: usize, done: bool) -> Result<(), AppError> {
+    crate::jobs::update(&app, |board| crate::jobs::mark(board, step, done)).map(|_| ())
+}
+
+#[tauri::command]
 pub fn show_planner(app: AppHandle, day: Option<String>) -> Result<(), AppError> {
     crate::planner::show(&app, &day.unwrap_or_else(crate::planner::today))
 }
