@@ -242,6 +242,34 @@ error?" gets a useful plain explanation; grading feels fair.
 - **Tests always run in a scratch copy** under app data, never in the user's
   folder, so no stray `__pycache__` or hidden test lands there.
 
+## Changed after the final review
+
+The review found one-line ways around the structural check, such as
+`random._os.system(...)`, `typing.sys.modules`, `operator.attrgetter`, and a
+starter named `os.py` or `unittest.py`. So:
+
+- **A runtime guard.** Every test run starts with a Python audit hook
+  (PEP 578), which can't be removed once installed. For the whole run it
+  blocks starting programs, network, native code (`ctypes`), registry access,
+  and writing, deleting or renaming files. Reading is allowed. This applies to
+  the user's code too during runs. Labs are plain logic, so nothing legitimate
+  is lost, and it means even a bad lab can't do harm while it runs. (This
+  replaces "the user's own code is never checked" for run time.)
+- **The structural check now also refuses:**
+  - a starter file named like any Python module;
+  - dotted imports (except `collections.abc`);
+  - importing private names or modules from an allowed module;
+  - module-valued attributes (`.sys`, `.os`, `._os`, and others);
+  - `_private` attributes of imported modules;
+  - `attrgetter`, `methodcaller` and `Formatter`.
+- **The count comes from unittest's own report** (stderr, last `Ran` line),
+  so printed text can't fake a grade.
+- **A timeout kills the whole process tree** (`taskkill /T`), and the
+  interpreter is resolved to the base Python, not a venv redirector.
+
+An OS-level sandbox (a Job Object or restricted token) stays a possible later
+hardening.
+
 ## Left to the builder
 
 Exact README wording, scratch-folder cleanup timing, styling (match v1/v2),

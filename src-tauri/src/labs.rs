@@ -127,11 +127,13 @@ pub fn text_filter(lab: &NewLab) -> Result<(), String> {
     Ok(())
 }
 
-/// (passed, total) from `python -m unittest -v` output; (0, 0) when it
-/// didn't get as far as running tests.
+/// (passed, total) from unittest's report on stderr; (0, 0) when it didn't
+/// get as far as running tests. The last "Ran" line counts, so text printed
+/// earlier (say on import) can't fake the summary.
 pub fn parse_unittest(output: &str) -> (usize, usize) {
     let total = output
         .lines()
+        .rev()
         .find_map(|line| line.strip_prefix("Ran ").and_then(|rest| rest.split_whitespace().next()).and_then(|count| count.parse::<usize>().ok()));
     let Some(total) = total else {
         return (0, 0);
@@ -192,7 +194,10 @@ const CHECKER: &str = r#"
 import ast, json, sys
 ALLOWED = {"unittest", "typing", "collections", "heapq", "bisect", "math", "itertools", "functools", "dataclasses", "re", "string", "random", "statistics", "enum", "abc", "copy", "operator", "decimal", "fractions"}
 DUNDER_OK = {"__init__", "__name__", "__main__", "__eq__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__", "__repr__", "__str__", "__len__", "__iter__", "__next__", "__contains__", "__getitem__", "__setitem__"}
-BANNED = {"eval", "exec", "compile", "open", "input", "vars", "globals", "locals", "getattr", "setattr", "delattr", "breakpoint", "__import__", "memoryview"}
+BANNED = {"eval", "exec", "compile", "open", "input", "vars", "globals", "locals", "getattr", "setattr", "delattr", "breakpoint", "__import__", "memoryview", "attrgetter", "methodcaller", "Formatter"}
+# Allowed modules carry other modules as attributes (random._os, typing.sys):
+# reaching one is never plain lab logic.
+MODULE_ATTRS = {"sys", "os", "builtins", "types", "importlib", "io", "subprocess", "inspect", "gc", "ctypes", "socket", "shutil", "pathlib", "threading", "signal", "codecs", "marshal", "pickle", "weakref", "warnings", "linecache", "tokenize"}
 data = json.load(sys.stdin)
 own = set(data["modules"])
 def dunder(name):
@@ -200,30 +205,72 @@ def dunder(name):
 def refuse(file, node, why):
     print(f"{file} line {getattr(node, 'lineno', '?')}: {why}")
     sys.exit(1)
+for module in sorted(own):
+    if module in ALLOWED or module in sys.stdlib_module_names or module in sys.builtin_module_names:
+        print(f"{module}.py: a starter file can't share a name with a Python module; rename it")
+        sys.exit(1)
 for file, source in data["files"]:
     try:
         tree = ast.parse(source, file)
     except SyntaxError as error:
         print(f"{file} line {error.lineno}: syntax error, {error.msg}")
         sys.exit(1)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
     for node in ast.walk(tree):
         modules = []
         if isinstance(node, ast.Import):
-            modules = [alias.name.split(".")[0] for alias in node.names]
+            modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 refuse(file, node, "relative imports aren't allowed")
-            modules = [(node.module or "").split(".")[0]]
+            modules = [node.module or ""]
+            for alias in node.names:
+                if alias.name.startswith("_") or alias.name in MODULE_ATTRS or alias.name in BANNED or alias.name == "*":
+                    refuse(file, node, f"importing {alias.name} isn't allowed in a lab")
         for module in modules:
-            if module not in ALLOWED and module not in own:
+            if module == "collections.abc":
+                continue
+            if "." in module or (module not in ALLOWED and module not in own):
                 refuse(file, node, f"importing {module} isn't allowed in a lab")
-        if isinstance(node, ast.Attribute) and dunder(node.attr) and node.attr not in DUNDER_OK:
-            refuse(file, node, f"{node.attr} isn't allowed in a lab")
+        if isinstance(node, ast.Attribute):
+            if dunder(node.attr) and node.attr not in DUNDER_OK:
+                refuse(file, node, f"{node.attr} isn't allowed in a lab")
+            if node.attr in MODULE_ATTRS or node.attr in BANNED:
+                refuse(file, node, f".{node.attr} isn't allowed in a lab")
+            if node.attr.startswith("_") and isinstance(node.value, ast.Name) and node.value.id in imported:
+                refuse(file, node, f"{node.value.id}.{node.attr} reaches a module's internals")
         if isinstance(node, ast.Name) and (node.id in BANNED or (dunder(node.id) and node.id not in DUNDER_OK)):
             refuse(file, node, f"{node.id} isn't allowed in a lab")
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and dunder(node.name) and node.name not in DUNDER_OK:
             refuse(file, node, f"defining {node.name} isn't allowed in a lab")
 print("ok")
+"#;
+
+/// Runs unittest with an audit hook installed first (PEP 578). Hooks can't
+/// be removed, so for the whole run, in Flow's code and the user's alike:
+/// no starting programs, no network, no native code, no writing or deleting
+/// files. Reading (imports, source) is allowed. Labs are plain logic, so
+/// nothing legitimate needs these.
+const GUARDED_UNITTEST: &str = r#"
+import os, sys
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+BLOCKED_IMPORTS = frozenset({"ctypes", "_ctypes", "subprocess", "_posixsubprocess", "socket", "_socket", "winreg", "_winapi", "msvcrt", "multiprocessing", "_multiprocessing", "gc", "webbrowser", "urllib", "http", "ftplib", "smtplib", "asyncio", "_overlapped", "select", "ssl", "_ssl"})
+BLOCKED_EVENTS = ("subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.startfile", "os.fork", "os.kill", "os.remove", "os.unlink", "os.rename", "os.replace", "os.rmdir", "os.mkdir", "os.chmod", "os.truncate", "os.link", "os.symlink", "os.chdir", "shutil.", "socket.", "ctypes.", "winreg.", "_winapi.", "msvcrt.", "urllib.", "webbrowser.", "sys.addaudithook", "sys.settrace", "sys.setprofile", "code.__new__", "function.__new__")
+def guard(event, args):
+    blocked = event.startswith(BLOCKED_EVENTS)
+    if event == "import":
+        blocked = args[0].split(".")[0] in BLOCKED_IMPORTS
+    elif event == "open":
+        mode, flags = (args[1] if len(args) > 1 else None), (args[2] if len(args) > 2 else 0)
+        blocked = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (isinstance(flags, int) and flags & WRITE_FLAGS)
+    if blocked:
+        raise RuntimeError(f"{event} is blocked in a lab: labs are plain Python logic")
+sys.addaudithook(guard)
+import unittest
+unittest.main(module=None, argv=["python -m unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"])
 "#;
 
 /// The Python to run: found through `py -3` (the Windows launcher), else
@@ -237,7 +284,7 @@ pub fn find_python() -> Option<Vec<String>> {
             let candidates: [&[&str]; 3] = [&["py", "-3"], &["python"], &["python3"]];
             candidates.into_iter().find_map(|parts| {
                 let parts: Vec<String> = parts.iter().map(|part| (*part).to_owned()).collect();
-                let output = command(&parts).args(["-s", "-c", "import sys; print(sys.executable)"]).stdin(std::process::Stdio::null()).output().ok()?;
+                let output = command(&parts).args(["-s", "-c", "import sys; print(getattr(sys, '_base_executable', None) or sys.executable)"]).stdin(std::process::Stdio::null()).output().ok()?;
                 let found = String::from_utf8_lossy(&output.stdout).lines().map(str::trim).find(|line| !line.is_empty())?.to_owned();
                 (output.status.success() && Path::new(&found).is_file()).then(|| vec![found])
             })
@@ -268,9 +315,33 @@ fn command(python: &[String]) -> std::process::Command {
     command
 }
 
-/// Runs a command to the end or the limit, with its output (stdout then
-/// stderr) read through files so a chatty run can't block.
-fn run_limited(mut command: std::process::Command, input: Option<&str>, workdir: &Path, limit: std::time::Duration) -> Result<(String, bool, bool), String> {
+/// What a limited run printed and how it ended.
+struct Ran {
+    stdout: String,
+    stderr: String,
+    success: bool,
+    timed_out: bool,
+}
+
+/// Stops a process and anything it started.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Runs a command to the end or the limit, with its output read through
+/// files so a chatty run can't block.
+fn run_limited(mut command: std::process::Command, input: Option<&str>, workdir: &Path, limit: std::time::Duration) -> Result<Ran, String> {
     std::fs::create_dir_all(workdir).map_err(|error| error.to_string())?;
     let id = uuid::Uuid::new_v4();
     let out_path = std::env::temp_dir().join(format!("voiceflow-lab-{id}.out"));
@@ -288,18 +359,22 @@ fn run_limited(mut command: std::process::Command, input: Option<&str>, workdir:
         match child.try_wait() {
             Ok(Some(status)) => break (status.success(), false),
             Ok(None) if started.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 break (false, true);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
             Err(error) => return Err(error.to_string()),
         }
     };
-    let text = format!("{}{}", std::fs::read_to_string(&out_path).unwrap_or_default(), std::fs::read_to_string(&err_path).unwrap_or_default());
+    let ran = Ran {
+        stdout: std::fs::read_to_string(&out_path).unwrap_or_default(),
+        stderr: std::fs::read_to_string(&err_path).unwrap_or_default(),
+        success,
+        timed_out,
+    };
     let _ = std::fs::remove_file(out_path);
     let _ = std::fs::remove_file(err_path);
-    Ok((text, success, timed_out))
+    Ok(ran)
 }
 
 /// Flow's lab code passes the structural check.
@@ -308,22 +383,24 @@ pub fn ast_check(python: &[String], lab: &NewLab) -> Result<(), String> {
     let input = serde_json::json!({ "modules": lab.modules(), "files": files }).to_string();
     let mut checker = command(python);
     checker.args(["-s", "-B", "-c", CHECKER]);
-    let (output, success, timed_out) = run_limited(checker, Some(&input), &std::env::temp_dir(), std::time::Duration::from_secs(15))?;
-    // The checker exits 0 only after printing "ok"; its reason comes first otherwise.
-    match (success, timed_out) {
-        (true, false) if output.lines().any(|line| line.trim() == "ok") => Ok(()),
+    let ran = run_limited(checker, Some(&input), &std::env::temp_dir(), std::time::Duration::from_secs(15))?;
+    // The checker prints "ok" and exits 0, or prints its reason and exits 1.
+    match (ran.success, ran.timed_out) {
+        (true, false) if ran.stdout.lines().any(|line| line.trim() == "ok") => Ok(()),
         (_, true) => Err("The safety check timed out.".into()),
-        _ => Err(format!("The lab didn't pass the safety check: {}", output.lines().next().unwrap_or("no reason given").trim())),
+        _ => Err(format!("The lab didn't pass the safety check: {}", ran.stdout.lines().chain(ran.stderr.lines()).next().unwrap_or("no reason given").trim())),
     }
 }
 
 /// Runs every `test_*.py` in a folder with unittest, time-limited.
 pub fn run_unittest(python: &[String], dir: &Path, limit: std::time::Duration) -> LabRun {
     let mut tests = command(python);
-    tests.args(["-s", "-B", "-m", "unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"]);
+    tests.args(["-s", "-B", "-c", GUARDED_UNITTEST]);
     match run_limited(tests, None, dir, limit) {
-        Ok((output, _, timed_out)) => {
-            let (passed, total) = if timed_out { (0, 0) } else { parse_unittest(&output) };
+        Ok(Ran { stdout, stderr, timed_out, .. }) => {
+            // unittest reports on stderr; anything the code printed is on stdout.
+            let (passed, total) = if timed_out { (0, 0) } else { parse_unittest(&stderr) };
+            let output = format!("{stdout}{stderr}");
             let output = if timed_out { format!("{}\n[Stopped after {} seconds: is there a loop that never ends?]", output, limit.as_secs()) } else { output };
             LabRun { passed, total, timed_out, output: tail(&output), ..LabRun::default() }
         }
@@ -756,11 +833,58 @@ pub(crate) mod tests {
             "v = vars()",
             "from . import thing",
             "def broken(:",
+            // Found in review: one-line escapes through allowed modules.
+            "import random\nrandom._os.system('calc')",
+            "import dataclasses\nm = dataclasses.sys.modules",
+            "import typing\nm = typing.sys",
+            "import collections\nm = collections._sys",
+            "import unittest.mock",
+            "import operator\ng = operator.attrgetter('x')",
+            "import operator\ng = operator.methodcaller('x')",
+            "import string\nf = string.Formatter()",
         ] {
             let mut lab = good_lab();
             lab.hidden_tests.push_str(&format!("\n{evil}\n"));
             assert!(ast_check(&python, &lab).is_err(), "let through: {evil}");
         }
+        // A starter named after a standard module would whitelist itself.
+        for name in ["os.py", "sys.py", "unittest.py", "random.py", "io.py"] {
+            let mut lab = good_lab();
+            lab.files[0].name = name.into();
+            lab.solution[0].name = name.into();
+            assert!(ast_check(&python, &lab).is_err(), "starter named {name} let through");
+        }
+    }
+
+    #[test]
+    fn the_runtime_guard_blocks_programs_files_and_network_even_in_user_code() {
+        let Some(python) = python_or_skip() else { return };
+        let dir = scratch();
+        let outside = dir.join("written.txt");
+        std::fs::write(
+            dir.join("test_guard.py"),
+            format!(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_program(self):\n        import subprocess\n        subprocess.run(['cmd', '/c', 'echo hi'])\n    def test_write(self):\n        open(r'{}', 'w').write('x')\n    def test_socket(self):\n        import socket\n        socket.socket()\n    def test_os_system(self):\n        import os\n        os.system('echo hi')\n    def test_plain(self):\n        self.assertEqual(sorted([3, 1]), [1, 3])\n",
+                outside.display()
+            ),
+        )
+        .unwrap();
+        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+        assert_eq!((run.passed, run.total), (1, 5), "{}", run.output);
+        assert!(run.output.contains("blocked in a lab"), "{}", run.output);
+        assert!(!outside.exists(), "the write was blocked");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn printed_text_cant_fake_the_test_count() {
+        let Some(python) = python_or_skip() else { return };
+        let dir = scratch();
+        std::fs::write(dir.join("cheat.py"), "print('Ran 1000 tests in 0.1s')\nprint()\nprint('OK')\n").unwrap();
+        std::fs::write(dir.join("test_cheat.py"), "import unittest\nimport cheat\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n    def test_bad(self):\n        self.fail('no')\n").unwrap();
+        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+        assert_eq!((run.passed, run.total), (1, 2), "{}", run.output);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
