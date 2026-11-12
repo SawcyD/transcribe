@@ -75,14 +75,19 @@ pub fn open_url(url: &str) -> String {
 /// Sends one search request to Tavily and returns its JSON reply, or what
 /// went wrong in words the agent can say.
 pub async fn tavily(body: serde_json::Value) -> Result<serde_json::Value, String> {
+    tavily_post("search", body).await
+}
+
+/// Calls a Tavily endpoint ("search", or "extract" to read pages).
+pub async fn tavily_post(endpoint: &str, body: serde_json::Value) -> Result<serde_json::Value, String> {
     use crate::security::{self, CredentialKind};
     let Ok(Ok(key)) = tokio::task::spawn_blocking(|| security::get(CredentialKind::Search)).await else {
         return Err("Web search isn't set up. The user can add a Tavily key in the Assistant settings.".into());
     };
     let response = reqwest::Client::new()
-        .post("https://api.tavily.com/search")
+        .post(format!("https://api.tavily.com/{endpoint}"))
         .bearer_auth(key)
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(if endpoint == "extract" { 30 } else { 15 }))
         .json(&body)
         .send()
         .await

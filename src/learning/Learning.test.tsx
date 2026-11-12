@@ -1,6 +1,6 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import type { LearningStore } from "../lib/native";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LearningStep, LearningStore } from "../lib/native";
 import { LearningView } from "./Learning";
 
 const scores = (points: number[]) =>
@@ -71,5 +71,82 @@ describe("LearningView", () => {
   it("says how to start when nothing is saved", () => {
     render(<LearningView store={{ active: "", topics: [], sources: [] }} />);
     expect(screen.getByText(/activate learning mode/)).toBeInTheDocument();
+  });
+});
+
+const option = (letter: string) => [`${letter} one`, `${letter} two`, `${letter} three`, `${letter} four`];
+
+function quizStore(fromSource = true): LearningStore {
+  const step: LearningStep = {
+    title: "DHCP and DNS",
+    summary: "How a PC gets an address",
+    sourceTitle: "Microsoft Learn",
+    sourceUrl: "https://learn.microsoft.com/b",
+    attempts: [],
+    lesson: {
+      fromSource,
+      basedOn: "https://learn.microsoft.com/b",
+      points: ["A DHCP server leases addresses", "DNS turns names into addresses", "No lease means a 169.254 address"],
+      images: [],
+      candidates: [],
+    },
+    quiz: {
+      fromSource,
+      created: "t1",
+      questions: [
+        { prompt: "What hands out addresses?", options: option("Q1"), answer: 1, chosen: 1 },
+        { prompt: "What resolves names?", options: option("Q2"), answer: null, chosen: null },
+        { prompt: "What is 169.254?", options: option("Q3"), answer: 2, chosen: 0 },
+      ],
+      explain: { prompt: "Why can a PC show Wi-Fi but no internet?", answer: "", points: null, note: "" },
+    },
+  };
+  return {
+    active: "t1",
+    sources: [],
+    topics: [{ id: "t1", title: "Help desk", goal: "", updated: "", focus: 2, scenario: null, steps: [{ ...step, title: "Method", lesson: null, quiz: null }, step] }],
+  };
+}
+
+const actions = () => ({ answer: vi.fn(() => Promise.resolve()), explain: vi.fn(() => Promise.resolve(false)), image: vi.fn(() => Promise.resolve("data:image/png;base64,AA==")) });
+
+describe("lessons and quizzes", () => {
+  it("shows the focused step's lesson with its source, or says it's from Flow's own knowledge", () => {
+    render(<LearningView store={quizStore()} actions={actions()} />);
+    const lesson = screen.getByRole("region", { name: "Lesson" });
+    expect(lesson).toHaveTextContent("Lesson · step 2: DHCP and DNS");
+    expect(lesson).toHaveTextContent("Based on: Microsoft Learn");
+    expect(within(lesson).getAllByRole("listitem")).toHaveLength(3);
+    cleanup();
+    render(<LearningView store={quizStore(false)} actions={actions()} />);
+    expect(screen.getByRole("region", { name: "Lesson" })).toHaveTextContent("From Flow's own knowledge");
+    expect(screen.getByRole("region", { name: "Quiz" })).toHaveTextContent("From Flow's own knowledge");
+  });
+
+  it("marks answered questions and lets unanswered ones be clicked", () => {
+    const spy = actions();
+    render(<LearningView store={quizStore()} actions={spy} />);
+    const quiz = screen.getByRole("region", { name: "Quiz" });
+    expect(quiz).toHaveTextContent("Quiz · 2/3 answered · 1 right");
+    const [first, second, third] = within(quiz).getAllByRole("group");
+    within(first).getAllByRole("button").forEach((button) => expect(button).toBeDisabled());
+    expect(within(first).getByRole("button", { name: /B\. Q1 two/ })).toHaveAttribute("data-result", "right");
+    expect(within(third).getByRole("button", { name: /A\. Q3 one/ })).toHaveAttribute("data-result", "wrong");
+    expect(within(third).getByRole("button", { name: /C\. Q3 three/ })).toHaveAttribute("data-result", "key");
+    expect(within(second).queryByText((_, element) => element?.getAttribute("data-result") === "key")).toBeNull();
+    fireEvent.click(within(second).getByRole("button", { name: /B\. Q2 two/ }));
+    expect(spy.answer).toHaveBeenCalledWith("t1", 2, 2, 1);
+    const badges = within(screen.getByRole("list", { name: "Roadmap" })).getAllByRole("listitem")[1];
+    expect(badges).toHaveTextContent("Lesson ✓");
+    expect(badges).toHaveTextContent("Quiz 1/3");
+  });
+
+  it("sends a typed explanation and says when Flow will grade it", async () => {
+    const spy = actions();
+    render(<LearningView store={quizStore()} actions={spy} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Why can a PC show Wi-Fi but no internet?" }), { target: { value: "No DHCP lease" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(spy.explain).toHaveBeenCalledWith("t1", 2, "No DHCP lease");
+    await waitFor(() => expect(screen.getByText(/Flow grades this when you're in a call/)).toBeInTheDocument());
   });
 });

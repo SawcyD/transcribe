@@ -509,7 +509,52 @@ pub fn roadmap_mark(app: AppHandle, step: usize, done: bool) -> Result<(), AppEr
 
 #[tauri::command]
 pub fn learning_read(app: AppHandle) -> Result<crate::learning::Learning, AppError> {
-    crate::learning::read(&app)
+    // Quiz keys stay hidden until each question is answered.
+    crate::learning::read(&app).map(|learning| crate::lessons::for_window(&learning))
+}
+
+/// A quiz answer clicked in the window. Flow hears it when a call is live.
+#[tauri::command]
+pub async fn learning_answer(app: AppHandle, state: State<'_, AppState>, topic: String, step: usize, question: usize, choice: usize) -> Result<(), AppError> {
+    let answered = crate::learning::update(&app, |learning| crate::lessons::answer(learning, Some((&topic, step)), question, choice))
+        .map_err(AppError::Configuration)?;
+    if crate::voice_agent::is_running(&state).await {
+        agent_send_message(app, state, crate::lessons::answered_message(&answered), Vec::new()).await?;
+    }
+    Ok(())
+}
+
+/// An own-words answer typed in the window. Returns whether Flow heard it
+/// (a call is live); otherwise it waits for the next call.
+#[tauri::command]
+pub async fn learning_explain(app: AppHandle, state: State<'_, AppState>, topic: String, step: usize, answer: String) -> Result<bool, AppError> {
+    crate::learning::update(&app, |learning| crate::lessons::explain(learning, Some((&topic, step)), &answer, None)).map_err(AppError::Configuration)?;
+    if !crate::voice_agent::is_running(&state).await {
+        return Ok(false);
+    }
+    let message = format!("My answer to the explain question on step {step}, typed in the window: {}", answer.trim());
+    agent_send_message(app, state, message, Vec::new()).await?;
+    Ok(true)
+}
+
+/// A lesson picture as a data URL (the window may only show data: images).
+/// Only pictures a lesson shows are fetched; recent ones are kept in memory.
+#[tauri::command]
+pub async fn learning_image(app: AppHandle, url: String) -> Result<String, AppError> {
+    static CACHE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    if !crate::lessons::lesson_image_allowed(&crate::learning::read(&app)?, &url) {
+        return Err(AppError::Configuration("that picture isn't on a lesson".into()));
+    }
+    if let Some((_, data)) = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(cached, _)| *cached == url) {
+        return Ok(data.clone());
+    }
+    let (data, _) = crate::launcher::fetch_image(&url).await.map_err(AppError::Configuration)?;
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.push((url, data.clone()));
+    if cache.len() > 12 {
+        cache.remove(0);
+    }
+    Ok(data)
 }
 
 #[tauri::command]

@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, ExternalLink, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { events, isTauri, native, type LearningAttempt, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
+import { events, isTauri, native, type LearningAttempt, type LearningQuiz, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
 
 /** Same rubric and pass mark as learning.rs. */
 const RUBRIC: Record<ScenarioKind, string[]> = {
@@ -25,6 +25,125 @@ function status(step: LearningStep): "not started" | "practising" | "passed" {
   return score === null ? "not started" : score >= PASS_PERCENT ? "passed" : "practising";
 }
 
+const LETTERS = ["A", "B", "C", "D"];
+
+function rightCount(quiz: LearningQuiz): number {
+  return quiz.questions.filter((question) => question.chosen !== null && question.chosen === question.answer).length;
+}
+
+/** What the window does when the user answers; the real app calls the backend. */
+export interface LearningActions {
+  answer: (topic: string, step: number, question: number, choice: number) => Promise<void>;
+  /** Resolves true when Flow heard it in a live call. */
+  explain: (topic: string, step: number, answer: string) => Promise<boolean>;
+  image: (url: string) => Promise<string>;
+}
+
+const nativeActions: LearningActions = {
+  answer: native.learningAnswer,
+  explain: native.learningExplain,
+  image: native.learningImage,
+};
+
+/** A lesson picture, fetched as a data URL (the window can't load web images). */
+function LessonImage({ url, load }: { url: string; load: LearningActions["image"] }) {
+  const [data, setData] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    load(url)
+      .then((value) => live && setData(value))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [url, load]);
+  let host = url;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    // keep the raw address
+  }
+  return (
+    <figure className="learning__figure">
+      {data ? <img src={data} alt="" /> : <div className="learning__figure-wait" aria-hidden />}
+      <figcaption>{host}</figcaption>
+    </figure>
+  );
+}
+
+const OWN_KNOWLEDGE = "From Flow's own knowledge: the source page couldn't be read.";
+
+function QuizPanel({ topic, step, quiz, actions }: { topic: string; step: number; quiz: LearningQuiz; actions: LearningActions }) {
+  const [draft, setDraft] = useState("");
+  const [sent, setSent] = useState<string | null>(null);
+  const answered = quiz.questions.filter((question) => question.chosen !== null).length;
+  const send = () => {
+    const text = draft.trim();
+    if (!text) return;
+    actions
+      .explain(topic, step, text)
+      .then((heard) => setSent(heard ? "Sent to Flow." : "Saved. Flow grades this when you're in a call."))
+      .catch((cause: unknown) => setSent(String(cause instanceof Error ? cause.message : cause)));
+  };
+  return (
+    <section className="learning__card" aria-label="Quiz">
+      <h2>
+        Quiz · {answered}/{quiz.questions.length} answered · {rightCount(quiz)} right
+      </h2>
+      {!quiz.fromSource && <p className="learning__rubric">{OWN_KNOWLEDGE}</p>}
+      <ol className="learning__questions">
+        {quiz.questions.map((question, index) => {
+          const done = question.chosen !== null;
+          return (
+            <li key={index}>
+              <div role="group" aria-label={`Question ${index + 1}`} className="learning__question">
+                <p>{question.prompt}</p>
+                <div className="learning__options">
+                  {question.options.map((option, choice) => {
+                    const result = !done ? undefined : choice === question.chosen ? (choice === question.answer ? "right" : "wrong") : choice === question.answer ? "key" : undefined;
+                    return (
+                      <button
+                        key={choice}
+                        type="button"
+                        className="learning__option"
+                        data-result={result}
+                        disabled={done}
+                        onClick={() => void actions.answer(topic, step, index + 1, choice).catch(() => undefined)}
+                      >
+                        {LETTERS[choice]}. {option}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="learning__explain">
+        <label htmlFor="learning-explain">{quiz.explain.prompt}</label>
+        {quiz.explain.points !== null ? (
+          <>
+            <p className="learning__brief">{quiz.explain.answer}</p>
+            <p className="learning__feedback">
+              <span className="learning__points">Explain {quiz.explain.points}/3</span> {quiz.explain.note}
+            </p>
+          </>
+        ) : (
+          <>
+            {quiz.explain.answer && <p className="learning__rubric">Your answer: {quiz.explain.answer} (waiting for Flow's grade)</p>}
+            <textarea id="learning-explain" className="learning__answer" rows={3} value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="Type it, or just say it to Flow." />
+            <button type="button" className="learning__send" onClick={send} disabled={!draft.trim()}>
+              Send
+            </button>
+            {sent && <p className="learning__rubric">{sent}</p>}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
 /** The learning store, kept live as Flow changes it. */
 function useLearning(): LearningStore | null {
   const [store, setStore] = useState<LearningStore | null>(null);
@@ -38,13 +157,14 @@ function useLearning(): LearningStore | null {
 }
 
 /** The topic's roadmap, the open scenario and the latest grade. Flow drives it by voice. */
-export function LearningView({ store }: { store: LearningStore }) {
+export function LearningView({ store, actions = nativeActions }: { store: LearningStore; actions?: LearningActions }) {
   const [open, setOpen] = useState<number | null>(null);
   const topic = store.topics.find((saved) => saved.id === store.active) ?? null;
   const passed = topic?.steps.filter((step) => status(step) === "passed").length ?? 0;
   const latest = topic?.steps
     .flatMap((step, index) => step.attempts.map((attempt) => ({ attempt, step: index + 1 })))
     .sort((a, b) => b.attempt.at.localeCompare(a.attempt.at))[0];
+  const focus = topic?.focus ? topic.steps[topic.focus - 1] : undefined;
 
   return (
     <div className="notes learning">
@@ -84,6 +204,12 @@ export function LearningView({ store }: { store: LearningStore }) {
                         {state === "passed" ? <Check size={13} /> : index + 1}
                       </span>
                       <span className="learning__title">{step.title}</span>
+                      {step.lesson?.points.length ? <span className="learning__badge">Lesson ✓</span> : null}
+                      {step.quiz && (
+                        <span className="learning__badge">
+                          Quiz {rightCount(step.quiz)}/{step.quiz.questions.length}
+                        </span>
+                      )}
                       {score !== null && <span className="learning__score">{score}%</span>}
                     </button>
                     {open === index && <p className="learning__summary">{step.summary}</p>}
@@ -94,6 +220,33 @@ export function LearningView({ store }: { store: LearningStore }) {
                 );
               })}
             </ol>
+            {focus?.lesson && (
+              <section className="learning__card" aria-label="Lesson">
+                <h2>
+                  Lesson · step {topic.focus}: {focus.title}
+                </h2>
+                {focus.lesson.fromSource ? (
+                  <button type="button" className="learning__source learning__based" title={focus.sourceUrl} onClick={() => void native.openLearningSource(focus.sourceUrl)}>
+                    <ExternalLink size={11} /> Based on: {focus.sourceTitle}
+                  </button>
+                ) : (
+                  <p className="learning__rubric">{OWN_KNOWLEDGE}</p>
+                )}
+                {focus.lesson.points.length > 0 ? (
+                  <ul className="learning__points-list">
+                    {focus.lesson.points.map((point) => (
+                      <li key={point}>{point}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="learning__rubric">Flow is reading the page…</p>
+                )}
+                {focus.lesson.images.map((url) => (
+                  <LessonImage key={url} url={url} load={actions.image} />
+                ))}
+              </section>
+            )}
+            {focus?.quiz && <QuizPanel key={`${topic.id}-${topic.focus}-${focus.quiz.created}`} topic={topic.id} step={topic.focus ?? 0} quiz={focus.quiz} actions={actions} />}
             {topic.scenario && (
               <section className="learning__card" aria-label="Scenario">
                 <h2>Scenario · step {topic.scenario.step}</h2>

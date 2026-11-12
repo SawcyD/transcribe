@@ -17,6 +17,7 @@ mod elevenlabs;
 mod launcher;
 mod jobs;
 mod learning;
+mod lessons;
 mod notes;
 mod resume;
 mod personality;
@@ -340,6 +341,9 @@ pub fn run() {
             commands::learning_read,
             commands::learning_select,
             commands::open_learning_source,
+            commands::learning_answer,
+            commands::learning_explain,
+            commands::learning_image,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

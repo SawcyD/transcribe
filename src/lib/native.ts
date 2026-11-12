@@ -91,9 +91,35 @@ export interface JobBoard {
 export type ScenarioKind = "troubleshooting" | "applying";
 export interface LearningScore { criterion: string; points: number; note: string }
 export interface LearningAttempt { at: string; kind: ScenarioKind; scores: LearningScore[]; feedback: string }
-export interface LearningStep { title: string; summary: string; sourceTitle: string; sourceUrl: string; attempts: LearningAttempt[] }
+export interface LearningLesson { fromSource: boolean; basedOn: string; points: string[]; images: string[]; candidates: string[] }
+/** answer is null until the question is answered (the key stays hidden). */
+export interface LearningQuestion { prompt: string; options: string[]; answer: number | null; chosen: number | null }
+export interface LearningQuiz {
+  fromSource: boolean;
+  questions: LearningQuestion[];
+  explain: { prompt: string; answer: string; points: number | null; note: string };
+  created: string;
+}
+export interface LearningStep {
+  title: string;
+  summary: string;
+  sourceTitle: string;
+  sourceUrl: string;
+  attempts: LearningAttempt[];
+  lesson?: LearningLesson | null;
+  quiz?: LearningQuiz | null;
+}
 export interface LearningScenario { step: number; kind: ScenarioKind; brief: string; started: string }
-export interface LearningTopic { id: string; title: string; goal: string; updated: string; steps: LearningStep[]; scenario: LearningScenario | null }
+export interface LearningTopic {
+  id: string;
+  title: string;
+  goal: string;
+  updated: string;
+  steps: LearningStep[];
+  scenario: LearningScenario | null;
+  /** Step (from 1) whose lesson and quiz the window shows; 0 for none. */
+  focus?: number;
+}
 export interface LearningStore { active: string; topics: LearningTopic[]; sources: { title: string; url: string }[] }
 
 export type AgentState = "connecting" | "listening" | "thinking" | "speaking" | "ended" | "error";
@@ -254,6 +280,10 @@ export const native = {
   learningRead: () => call<LearningStore>("learning_read", undefined, { active: "", topics: [], sources: [] }),
   learningSelect: (id: string) => call<void>("learning_select", { id }),
   openLearningSource: (url: string) => call<void>("open_learning_source", { url }),
+  learningAnswer: (topic: string, step: number, question: number, choice: number) => call<void>("learning_answer", { topic, step, question, choice }),
+  /** Resolves true when a call is live and Flow heard it. */
+  learningExplain: (topic: string, step: number, answer: string) => call<boolean>("learning_explain", { topic, step, answer }),
+  learningImage: (url: string) => call<string>("learning_image", { url }),
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),
