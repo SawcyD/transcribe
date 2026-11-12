@@ -48,6 +48,12 @@ use shortcuts::ShortcutAction;
 const TRAY_ID: &str = "voiceflow-tray";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Every window except main. VoiceFlow places and shows them itself, so
+/// window-state must never restore them: a pop-up opens only when asked.
+const FLOATING_WINDOWS: [&str; 10] = ["overlay", "assistant", "agent", "whiteboard", "planner", "notes", "jobs", "roadmap", "learning", "toast"];
+/// Pop-ups that hide instead of closing, so Flow can reopen them and nothing is lost.
+const HIDE_ON_CLOSE: [&str; 6] = ["whiteboard", "planner", "notes", "jobs", "roadmap", "learning"];
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -59,8 +65,8 @@ pub fn run() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 // Floating windows are positioned by VoiceFlow and start hidden;
-                // restoring them would reopen e.g. the voice-agent dock at launch.
-                .with_denylist(&["overlay", "assistant", "agent", "toast"])
+                // restoring them would reopen pop-ups at launch.
+                .with_denylist(&FLOATING_WINDOWS)
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
@@ -252,9 +258,7 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // The whiteboard and planner hide instead of closing, so Flow can
-            // reopen them and nothing is lost.
-            if matches!(window.label(), "whiteboard" | "planner" | "notes" | "jobs" | "roadmap" | "learning") {
+            if HIDE_ON_CLOSE.contains(&window.label()) {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
@@ -576,4 +580,22 @@ fn tray_icon(visual: TrayVisual) -> Image<'static> {
         }
     }
     Image::new_owned(rgba, size as u32, size as u32)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{FLOATING_WINDOWS, HIDE_ON_CLOSE};
+
+    #[test]
+    fn every_pop_up_stays_hidden_until_asked_for() {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let labels: Vec<&str> = config["app"]["windows"].as_array().unwrap().iter().filter_map(|window| window["label"].as_str()).collect();
+        for label in labels.iter().filter(|label| **label != "main") {
+            assert!(FLOATING_WINDOWS.contains(label), "{label} would be reopened at launch by window-state");
+        }
+        for window in config["app"]["windows"].as_array().unwrap().iter().filter(|window| window["label"] != "main") {
+            assert_eq!(window["visible"], false, "{} starts visible", window["label"]);
+        }
+        assert!(HIDE_ON_CLOSE.iter().all(|label| FLOATING_WINDOWS.contains(label)));
+    }
 }
