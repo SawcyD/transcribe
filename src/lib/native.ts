@@ -100,6 +100,9 @@ export interface LearningQuiz {
   explain: { prompt: string; answer: string; points: number | null; note: string };
   created: string;
 }
+/** A run of a lab's tests: a check (visible only) or a grade (visible and hidden). */
+export interface LabRun { at: string; graded: boolean; passed: number; total: number; timedOut: boolean; output: string }
+export interface Lab { id: string; title: string; story: string; task: string; folder: string; files: string[]; created: string; runs: LabRun[] }
 export interface LearningStep {
   title: string;
   summary: string;
@@ -108,6 +111,7 @@ export interface LearningStep {
   attempts: LearningAttempt[];
   lesson?: LearningLesson | null;
   quiz?: LearningQuiz | null;
+  labs?: Lab[];
 }
 export interface LearningScenario { step: number; kind: ScenarioKind; brief: string; started: string }
 export interface LearningTopic {
@@ -284,6 +288,7 @@ export const native = {
   /** Resolves true when a call is live and Flow heard it. */
   learningExplain: (topic: string, step: number, answer: string) => call<boolean>("learning_explain", { topic, step, answer }),
   learningImage: (url: string) => call<string>("learning_image", { url }),
+  learningOpenLab: (topic: string, step: number) => call<void>("learning_open_lab", { topic, step }),
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),

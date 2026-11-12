@@ -537,6 +537,21 @@ pub async fn learning_explain(app: AppHandle, state: State<'_, AppState>, topic:
     Ok(true)
 }
 
+/// Opens a step's newest lab folder in VS Code (or Explorer).
+#[tauri::command]
+pub fn learning_open_lab(app: AppHandle, topic: String, step: usize) -> Result<(), AppError> {
+    let learning = crate::learning::read(&app)?;
+    let lab = learning
+        .topics
+        .iter()
+        .find(|saved| saved.id == topic)
+        .and_then(|saved| saved.steps.get(step.wrapping_sub(1)))
+        .and_then(|saved| saved.labs.iter().max_by(|a, b| a.created.cmp(&b.created)))
+        .ok_or_else(|| AppError::Configuration("that step has no lab".into()))?;
+    crate::labs::open_in_editor(std::path::Path::new(&lab.folder));
+    Ok(())
+}
+
 /// A lesson picture as a data URL (the window may only show data: images).
 /// Only pictures a lesson shows are fetched; recent ones are kept in memory.
 #[tauri::command]

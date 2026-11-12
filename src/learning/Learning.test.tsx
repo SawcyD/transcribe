@@ -108,7 +108,7 @@ function quizStore(fromSource = true): LearningStore {
   };
 }
 
-const actions = () => ({ answer: vi.fn(() => Promise.resolve()), explain: vi.fn(() => Promise.resolve(false)), image: vi.fn(() => Promise.resolve("data:image/png;base64,AA==")) });
+const actions = () => ({ answer: vi.fn(() => Promise.resolve()), explain: vi.fn(() => Promise.resolve(false)), image: vi.fn(() => Promise.resolve("data:image/png;base64,AA==")), openLab: vi.fn(() => Promise.resolve()) });
 
 describe("lessons and quizzes", () => {
   it("shows the focused step's lesson with its source, or says it's from Flow's own knowledge", () => {
@@ -148,5 +148,43 @@ describe("lessons and quizzes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(spy.explain).toHaveBeenCalledWith("t1", 2, "No DHCP lease");
     await waitFor(() => expect(screen.getByText(/Flow grades this when you're in a call/)).toBeInTheDocument());
+  });
+});
+
+describe("code labs", () => {
+  function labStore(): LearningStore {
+    const store = quizStore();
+    const step = store.topics[0].steps[1];
+    step.labs = [
+      {
+        id: "lab1",
+        title: "Fix the customer search",
+        story: "Acme's support tool can't find customers by name.",
+        task: "Make find_customer ignore case.",
+        folder: String.raw`C:\Users\me\Documents\VoiceFlow Labs\help-desk\02-fix-the-customer-search`,
+        files: ["customers.py"],
+        created: "t2",
+        runs: [
+          { at: "t3", graded: false, passed: 1, total: 2, timedOut: false, output: "test_case ... FAIL" },
+          { at: "t4", graded: true, passed: 9, total: 11, timedOut: false, output: "test_empty (test_hidden.Hidden.test_empty) ... FAIL" },
+        ],
+      },
+    ];
+    return store;
+  }
+
+  it("shows the lab's story, its last run and an open button", () => {
+    const spy = { ...actions(), openLab: vi.fn(() => Promise.resolve()) };
+    render(<LearningView store={labStore()} actions={spy} />);
+    const lab = screen.getByRole("region", { name: "Lab" });
+    expect(lab).toHaveTextContent("Fix the customer search");
+    expect(lab).toHaveTextContent("Acme's support tool can't find customers by name.");
+    expect(lab).toHaveTextContent("Graded 9/11 (82%)");
+    expect(lab).toHaveTextContent("02-fix-the-customer-search");
+    fireEvent.click(within(lab).getByRole("button", { name: "Open in VS Code" }));
+    expect(spy.openLab).toHaveBeenCalledWith("t1", 2);
+    const row = within(screen.getByRole("list", { name: "Roadmap" })).getAllByRole("listitem")[1];
+    expect(row).toHaveTextContent("Lab 82%");
+    expect(row).toHaveAttribute("data-status", "passed");
   });
 });

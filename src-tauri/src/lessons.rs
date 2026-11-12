@@ -483,7 +483,7 @@ pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Val
                 Err(problem) => problem,
             }
         }
-        _ => return None,
+        _ => return crate::labs::run(app, name, arguments).await,
     };
     Some(reply)
 }

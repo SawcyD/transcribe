@@ -1,0 +1,866 @@
+//! Learning mode v3: Python code labs. Flow writes a small "company
+//! codebase" for a roadmap step with visible tests, hidden tests and a
+//! reference solution. The app checks the lab before the user sees it (the
+//! solution passes everything, the starter fails something), writes it to
+//! Documents/VoiceFlow Labs, opens it in VS Code, and grades it later with
+//! the visible and hidden tests together.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Starter files a lab may have.
+const MAX_FILES: usize = 6;
+/// All of Flow's lab files together.
+const MAX_BYTES: usize = 40_000;
+/// Output kept from a run.
+const OUTPUT_CHARS: usize = 4_000;
+/// Text that never belongs in Flow's lab code: a cheap first filter before
+/// the structural check.
+const BANNED_TEXT: [&str; 10] = ["__import__", "eval(", "exec(", "compile(", "open(", "globals(", "getattr(", "setattr(", "breakpoint(", "input("];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LabRun {
+    pub at: String,
+    /// True for a grade (visible and hidden tests), false for a check.
+    pub graded: bool,
+    pub passed: usize,
+    pub total: usize,
+    pub timed_out: bool,
+    /// The end of the test output.
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Lab {
+    pub id: String,
+    pub title: String,
+    pub story: String,
+    pub task: String,
+    /// The user's lab folder.
+    pub folder: String,
+    /// Starter file names.
+    pub files: Vec<String>,
+    pub created: String,
+    pub runs: Vec<LabRun>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LabFile {
+    pub name: String,
+    pub content: String,
+}
+
+/// A lab as Flow sends it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct NewLab {
+    pub title: String,
+    pub story: String,
+    pub task: String,
+    pub files: Vec<LabFile>,
+    pub visible_tests: String,
+    pub hidden_tests: String,
+    pub solution: Vec<LabFile>,
+}
+
+fn module_name_ok(name: &str) -> bool {
+    name.strip_suffix(".py").is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+}
+
+impl NewLab {
+    /// Every file Flow wrote, with a name for messages.
+    fn all_files(&self) -> Vec<(&str, &str)> {
+        let mut all: Vec<(&str, &str)> = self.files.iter().map(|file| (file.name.as_str(), file.content.as_str())).collect();
+        all.push(("test_visible.py", &self.visible_tests));
+        all.push(("test_hidden.py", &self.hidden_tests));
+        all.extend(self.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())));
+        all
+    }
+
+    /// The starter modules' import names.
+    pub fn modules(&self) -> Vec<String> {
+        self.files.iter().filter_map(|file| file.name.strip_suffix(".py").map(str::to_owned)).collect()
+    }
+}
+
+/// The lab's files and sizes are sane, and the solution swaps in for the
+/// starter file for file (so "the starter fails" means something).
+pub fn check_shape(lab: &NewLab) -> Result<(), String> {
+    for (field, value) in [("title", &lab.title), ("story", &lab.story), ("task", &lab.task), ("visible_tests", &lab.visible_tests), ("hidden_tests", &lab.hidden_tests)] {
+        if value.trim().is_empty() {
+            return Err(format!("The lab needs its {field}."));
+        }
+    }
+    if lab.files.is_empty() || lab.files.len() > MAX_FILES {
+        return Err(format!("A lab has 1 to {MAX_FILES} starter files."));
+    }
+    for file in &lab.files {
+        if !module_name_ok(&file.name) || file.name.starts_with("test_") {
+            return Err(format!("\"{}\" isn't a usable file name: use lowercase_name.py, not starting with test_.", file.name));
+        }
+    }
+    let mut starter: Vec<&str> = lab.files.iter().map(|file| file.name.as_str()).collect();
+    let mut solution: Vec<&str> = lab.solution.iter().map(|file| file.name.as_str()).collect();
+    starter.sort_unstable();
+    solution.sort_unstable();
+    if starter != solution || starter.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("The solution must have the same file names as the starter, once each.".into());
+    }
+    let bytes: usize = lab.all_files().iter().map(|(_, content)| content.len()).sum();
+    if bytes > MAX_BYTES {
+        return Err(format!("The lab is too big ({bytes} bytes; 40 KB at most). Keep it small."));
+    }
+    Ok(())
+}
+
+/// A cheap first look for calls lab code never needs.
+pub fn text_filter(lab: &NewLab) -> Result<(), String> {
+    for (name, content) in lab.all_files() {
+        if let Some(banned) = BANNED_TEXT.iter().find(|banned| content.contains(*banned)) {
+            return Err(format!("{name} uses {banned}, which labs can't. Use plain Python logic only."));
+        }
+    }
+    Ok(())
+}
+
+/// (passed, total) from `python -m unittest -v` output; (0, 0) when it
+/// didn't get as far as running tests.
+pub fn parse_unittest(output: &str) -> (usize, usize) {
+    let total = output
+        .lines()
+        .find_map(|line| line.strip_prefix("Ran ").and_then(|rest| rest.split_whitespace().next()).and_then(|count| count.parse::<usize>().ok()));
+    let Some(total) = total else {
+        return (0, 0);
+    };
+    let count = |key: &str| -> usize {
+        output
+            .rsplit_once("FAILED (")
+            .map(|(_, rest)| rest.split(')').next().unwrap_or_default())
+            .into_iter()
+            .flat_map(|inside| inside.split(", "))
+            .filter_map(|part| part.strip_prefix(key).and_then(|value| value.parse::<usize>().ok()))
+            .sum()
+    };
+    (total.saturating_sub(count("failures=") + count("errors=")), total)
+}
+
+/// Lowercase words joined by dashes, for folder names.
+pub fn slug(text: &str) -> String {
+    let words: Vec<String> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return "lab".into();
+    }
+    let joined = words.join("-");
+    joined.chars().take(48).collect::<String>().trim_end_matches('-').to_owned()
+}
+
+/// A new folder for a lab: `<topic>/<NN>-<title>`, with -2, -3, ... when
+/// one exists, so the user's earlier work is never overwritten.
+pub fn lab_folder(base: &Path, topic: &str, step: usize, title: &str) -> PathBuf {
+    let parent = base.join(slug(topic));
+    let name = format!("{step:02}-{}", slug(title));
+    let mut folder = parent.join(&name);
+    let mut n = 2;
+    while folder.exists() {
+        folder = parent.join(format!("{name}-{n}"));
+        n += 1;
+    }
+    folder
+}
+
+/// A run's score out of 100.
+pub fn percent(run: &LabRun) -> u8 {
+    if run.total == 0 {
+        return 0;
+    }
+    u8::try_from((run.passed.min(run.total) * 100 + run.total / 2) / run.total).unwrap_or(100)
+}
+
+/// The best graded lab run on a step.
+pub fn best(step: &crate::learning::Step) -> Option<u8> {
+    step.labs.iter().flat_map(|lab| &lab.runs).filter(|run| run.graded).map(percent).max()
+}
+
+/// Reads the structure of Flow's lab code with Python's own parser and
+/// refuses anything beyond plain logic: imports outside the list, dunder
+/// tricks into Python's internals, and calls that reach files or code.
+const CHECKER: &str = r#"
+import ast, json, sys
+ALLOWED = {"unittest", "typing", "collections", "heapq", "bisect", "math", "itertools", "functools", "dataclasses", "re", "string", "random", "statistics", "enum", "abc", "copy", "operator", "decimal", "fractions"}
+DUNDER_OK = {"__init__", "__name__", "__main__", "__eq__", "__lt__", "__le__", "__gt__", "__ge__", "__hash__", "__repr__", "__str__", "__len__", "__iter__", "__next__", "__contains__", "__getitem__", "__setitem__"}
+BANNED = {"eval", "exec", "compile", "open", "input", "vars", "globals", "locals", "getattr", "setattr", "delattr", "breakpoint", "__import__", "memoryview"}
+data = json.load(sys.stdin)
+own = set(data["modules"])
+def dunder(name):
+    return name.startswith("__") and name.endswith("__") and len(name) > 4
+def refuse(file, node, why):
+    print(f"{file} line {getattr(node, 'lineno', '?')}: {why}")
+    sys.exit(1)
+for file, source in data["files"]:
+    try:
+        tree = ast.parse(source, file)
+    except SyntaxError as error:
+        print(f"{file} line {error.lineno}: syntax error, {error.msg}")
+        sys.exit(1)
+    for node in ast.walk(tree):
+        modules = []
+        if isinstance(node, ast.Import):
+            modules = [alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                refuse(file, node, "relative imports aren't allowed")
+            modules = [(node.module or "").split(".")[0]]
+        for module in modules:
+            if module not in ALLOWED and module not in own:
+                refuse(file, node, f"importing {module} isn't allowed in a lab")
+        if isinstance(node, ast.Attribute) and dunder(node.attr) and node.attr not in DUNDER_OK:
+            refuse(file, node, f"{node.attr} isn't allowed in a lab")
+        if isinstance(node, ast.Name) and (node.id in BANNED or (dunder(node.id) and node.id not in DUNDER_OK)):
+            refuse(file, node, f"{node.id} isn't allowed in a lab")
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and dunder(node.name) and node.name not in DUNDER_OK:
+            refuse(file, node, f"defining {node.name} isn't allowed in a lab")
+print("ok")
+"#;
+
+/// The Python to run: found through `py -3` (the Windows launcher), else
+/// `python`, then resolved to python.exe itself. The launcher runs Python as
+/// a child, so killing the launcher at the time limit would leave a looping
+/// test running.
+pub fn find_python() -> Option<Vec<String>> {
+    static FOUND: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let candidates: [&[&str]; 3] = [&["py", "-3"], &["python"], &["python3"]];
+            candidates.into_iter().find_map(|parts| {
+                let parts: Vec<String> = parts.iter().map(|part| (*part).to_owned()).collect();
+                let output = command(&parts).args(["-s", "-c", "import sys; print(sys.executable)"]).stdin(std::process::Stdio::null()).output().ok()?;
+                let found = String::from_utf8_lossy(&output.stdout).lines().map(str::trim).find(|line| !line.is_empty())?.to_owned();
+                (output.status.success() && Path::new(&found).is_file()).then(|| vec![found])
+            })
+        })
+        .clone()
+}
+
+const NO_PYTHON: &str = "Python isn't installed or isn't on PATH, so labs can't run. Install Python 3 from python.org (tick \"Add to PATH\").";
+
+/// A Python command with a cleared environment (so no PYTHON* variables
+/// apply) and no console window. Not `-I`: isolated mode skips the registry
+/// lookup some Windows installs need to find their standard library.
+fn command(python: &[String]) -> std::process::Command {
+    let mut command = std::process::Command::new(&python[0]);
+    command.args(&python[1..]);
+    command.env_clear();
+    for key in ["PATH", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "WINDIR"] {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Runs a command to the end or the limit, with its output (stdout then
+/// stderr) read through files so a chatty run can't block.
+fn run_limited(mut command: std::process::Command, input: Option<&str>, workdir: &Path, limit: std::time::Duration) -> Result<(String, bool, bool), String> {
+    std::fs::create_dir_all(workdir).map_err(|error| error.to_string())?;
+    let id = uuid::Uuid::new_v4();
+    let out_path = std::env::temp_dir().join(format!("voiceflow-lab-{id}.out"));
+    let err_path = std::env::temp_dir().join(format!("voiceflow-lab-{id}.err"));
+    let out = std::fs::File::create(&out_path).map_err(|error| error.to_string())?;
+    let err = std::fs::File::create(&err_path).map_err(|error| error.to_string())?;
+    command.current_dir(workdir).stdout(out).stderr(err).stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() });
+    let mut child = command.spawn().map_err(|error| format!("couldn't start Python: {error}"))?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        use std::io::Write;
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let started = std::time::Instant::now();
+    let (success, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.success(), false),
+            Ok(None) if started.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break (false, true);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    let text = format!("{}{}", std::fs::read_to_string(&out_path).unwrap_or_default(), std::fs::read_to_string(&err_path).unwrap_or_default());
+    let _ = std::fs::remove_file(out_path);
+    let _ = std::fs::remove_file(err_path);
+    Ok((text, success, timed_out))
+}
+
+/// Flow's lab code passes the structural check.
+pub fn ast_check(python: &[String], lab: &NewLab) -> Result<(), String> {
+    let files: Vec<(&str, &str)> = lab.all_files();
+    let input = serde_json::json!({ "modules": lab.modules(), "files": files }).to_string();
+    let mut checker = command(python);
+    checker.args(["-s", "-B", "-c", CHECKER]);
+    let (output, success, timed_out) = run_limited(checker, Some(&input), &std::env::temp_dir(), std::time::Duration::from_secs(15))?;
+    // The checker exits 0 only after printing "ok"; its reason comes first otherwise.
+    match (success, timed_out) {
+        (true, false) if output.lines().any(|line| line.trim() == "ok") => Ok(()),
+        (_, true) => Err("The safety check timed out.".into()),
+        _ => Err(format!("The lab didn't pass the safety check: {}", output.lines().next().unwrap_or("no reason given").trim())),
+    }
+}
+
+/// Runs every `test_*.py` in a folder with unittest, time-limited.
+pub fn run_unittest(python: &[String], dir: &Path, limit: std::time::Duration) -> LabRun {
+    let mut tests = command(python);
+    tests.args(["-s", "-B", "-m", "unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"]);
+    match run_limited(tests, None, dir, limit) {
+        Ok((output, _, timed_out)) => {
+            let (passed, total) = if timed_out { (0, 0) } else { parse_unittest(&output) };
+            let output = if timed_out { format!("{}\n[Stopped after {} seconds: is there a loop that never ends?]", output, limit.as_secs()) } else { output };
+            LabRun { passed, total, timed_out, output: tail(&output), ..LabRun::default() }
+        }
+        Err(problem) => LabRun { output: problem, ..LabRun::default() },
+    }
+}
+
+fn write_files<'a>(dir: &Path, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// The two checks before a lab reaches the user: the reference solution
+/// passes every test (at least 3), and the starter fails at least one.
+pub fn verify(python: &[String], scratch: &Path, lab: &NewLab) -> Result<(), String> {
+    let limit = std::time::Duration::from_secs(20);
+    let tests = [("test_visible.py", lab.visible_tests.as_str()), ("test_hidden.py", lab.hidden_tests.as_str())];
+    let solved = scratch.join(format!("check-solution-{}", uuid::Uuid::new_v4()));
+    write_files(&solved, lab.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests))?;
+    let run = run_unittest(python, &solved, limit);
+    let _ = std::fs::remove_dir_all(&solved);
+    if run.total < 3 {
+        return Err(format!("The lab needs at least 3 tests that run; got {}. Output:\n{}", run.total, run.output));
+    }
+    if run.passed != run.total {
+        return Err(format!("Your reference solution fails {} of {} tests, so a test or the solution is wrong. Fix it before handing the lab out. Output:\n{}", run.total - run.passed, run.total, run.output));
+    }
+    let starter = scratch.join(format!("check-starter-{}", uuid::Uuid::new_v4()));
+    write_files(&starter, lab.files.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests))?;
+    let run = run_unittest(python, &starter, limit);
+    let _ = std::fs::remove_dir_all(&starter);
+    if run.total > 0 && run.passed == run.total {
+        return Err("The starter code already passes every test, so there's nothing to do. Leave the task unsolved in the starter.".into());
+    }
+    Ok(())
+}
+
+/// Writes the user's lab folder (story, starter, visible tests) and the
+/// private copy (visible and hidden tests, solution) the grade uses.
+pub fn write_lab(folder: &Path, private: &Path, lab: &NewLab) -> Result<(), String> {
+    let readme = format!(
+        "# {}\n\n{}\n\n## Your task\n\n{}\n\n## Check your work\n\nIn this folder, run:\n\n    python -m unittest -v\n\nThese are the visible tests. When you're done, tell Flow: it grades with these and some hidden ones.\n",
+        lab.title.trim(),
+        lab.story.trim(),
+        lab.task.trim()
+    );
+    write_files(
+        folder,
+        std::iter::once(("README.md", readme.as_str()))
+            .chain(lab.files.iter().map(|file| (file.name.as_str(), file.content.as_str())))
+            .chain(std::iter::once(("test_visible.py", lab.visible_tests.as_str()))),
+    )?;
+    write_files(private, [("test_visible.py", lab.visible_tests.as_str()), ("test_hidden.py", lab.hidden_tests.as_str())])?;
+    write_files(&private.join("solution"), lab.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())))
+}
+
+/// Runs the user's current code against the private tests in a scratch
+/// copy: visible only for a check, visible and hidden for a grade. A missing
+/// file just makes its tests fail.
+pub fn lab_run(python: &[String], folder: &Path, private: &Path, files: &[String], scratch: &Path, graded: bool, limit: std::time::Duration) -> LabRun {
+    let dir = scratch.join(format!("run-{}", uuid::Uuid::new_v4()));
+    let copy = || -> Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        for name in files {
+            if let Ok(content) = std::fs::read(folder.join(name)) {
+                std::fs::write(dir.join(name), content).map_err(|error| error.to_string())?;
+            }
+        }
+        let tests: &[&str] = if graded { &["test_visible.py", "test_hidden.py"] } else { &["test_visible.py"] };
+        for name in tests {
+            std::fs::copy(private.join(name), dir.join(name)).map_err(|error| format!("the lab's private tests are missing ({error})"))?;
+        }
+        Ok(())
+    };
+    let mut run = match copy() {
+        Ok(()) => run_unittest(python, &dir, limit),
+        Err(problem) => LabRun { output: problem, ..LabRun::default() },
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    run.graded = graded;
+    run
+}
+
+/// Keeps the end of long output, where unittest puts the summary.
+pub fn tail(output: &str) -> String {
+    let chars: Vec<char> = output.chars().collect();
+    chars[chars.len().saturating_sub(OUTPUT_CHARS)..].iter().collect()
+}
+
+/// The failing tests in a run, as "name (visible)" or "name (hidden)".
+/// Only the result lines are read, so hidden test code never comes out.
+pub fn failing_tests(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|line| line.ends_with("... FAIL") || line.ends_with("... ERROR"))
+        .map(|line| {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            let which = if line.contains("test_hidden.") { "hidden" } else { "visible" };
+            format!("{name} ({which})")
+        })
+        .collect()
+}
+
+/// The lab Flow is working on: the newest on the active topic's focused
+/// step, or else the newest anywhere. (topic id, step from 1, lab)
+pub fn open_lab(learning: &crate::learning::Learning) -> Option<(String, usize, Lab)> {
+    let focused = learning
+        .topics
+        .iter()
+        .find(|topic| topic.id == learning.active && topic.focus > 0)
+        .and_then(|topic| topic.steps.get(topic.focus - 1).and_then(|step| step.labs.iter().max_by(|a, b| a.created.cmp(&b.created))).map(|lab| (topic.id.clone(), topic.focus, lab.clone())));
+    focused.or_else(|| {
+        learning
+            .topics
+            .iter()
+            .flat_map(|topic| topic.steps.iter().enumerate().flat_map(move |(index, step)| step.labs.iter().map(move |lab| (topic.id.clone(), index + 1, lab.clone()))))
+            .max_by(|a, b| a.2.created.cmp(&b.2.created))
+    })
+}
+
+/// A step's lab progress, for Flow.
+pub fn badge(step: &crate::learning::Step) -> String {
+    best(step).map(|score| format!("lab best {score}%")).unwrap_or_default()
+}
+
+/// What Flow knows about code labs, for its prompt.
+pub const PROMPT: &str = "For coding topics you can build a hands-on Python lab: offer one after the quiz, or instead of a scenario when the step is about writing code. Call create_lab with the step and a small made-up company codebase: one clear task, 1 to 3 short files, 3 to 8 visible tests and 2 to 5 hidden tests covering edge cases, and your own reference solution with the same file names. Use only plain Python and the standard modules unittest, typing, collections, heapq, bisect, math, itertools, functools, dataclasses, re, string, random, statistics, enum, abc, copy, operator, decimal and fractions; no files, input, eval or dunder tricks. The app checks the lab first; if create_lab says a check failed, fix the lab and call it again rather than handing it out. Once it opens in VS Code, tell the story in two sentences and the task in one. When the user asks what an error means or why a test fails, call run_lab_tests and explain the first failure in plain words, without giving away the whole fix unless they ask; for errors outside the tests, look at the screen if you can. When they say they're done, call grade_lab and say the score and one tip. open_lab reopens the folder.";
+
+/// The lab tools for the agent's function list.
+pub fn tools() -> Vec<serde_json::Value> {
+    let file_list = |description: &str| {
+        serde_json::json!({
+            "type": "array",
+            "description": description,
+            "items": { "type": "object", "properties": { "name": { "type": "string", "description": "lowercase_name.py" }, "content": { "type": "string" } }, "required": ["name", "content"] }
+        })
+    };
+    vec![
+        serde_json::json!({
+            "name": "create_lab",
+            "description": "Build a Python code lab for a step of the open topic. The app checks that your solution passes every test and the starter fails one, then writes the lab folder and opens it in VS Code.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "step": { "type": "integer", "description": "The step's number, from 1" },
+                    "title": { "type": "string", "description": "Short, like: Fix the customer search" },
+                    "story": { "type": "string", "description": "Two sentences: the made-up company and what's wrong" },
+                    "task": { "type": "string", "description": "Exactly what to change, in a sentence or two" },
+                    "files": file_list("The starter code the user changes"),
+                    "visible_tests": { "type": "string", "description": "test_visible.py: unittest tests the user can see and run" },
+                    "hidden_tests": { "type": "string", "description": "test_hidden.py: unittest edge-case tests used only for the grade" },
+                    "solution": file_list("Your reference solution: the same file names as the starter")
+                },
+                "required": ["step", "title", "story", "task", "files", "visible_tests", "hidden_tests", "solution"]
+            }
+        }),
+        serde_json::json!({
+            "name": "run_lab_tests",
+            "description": "Run the visible tests on the user's current lab code and get the output, to explain an error or a failing test.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+        serde_json::json!({
+            "name": "grade_lab",
+            "description": "Grade the user's lab with the visible and hidden tests and save the score on the step.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+        serde_json::json!({
+            "name": "open_lab",
+            "description": "Open the current lab's folder in VS Code again.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+    ]
+}
+
+/// Opens a lab folder in VS Code (the `code` command), or else in Explorer.
+pub fn open_in_editor(folder: &Path) -> String {
+    let mut code = std::process::Command::new(if cfg!(windows) { "cmd" } else { "code" });
+    if cfg!(windows) {
+        code.args(["/C", "code"]);
+    }
+    code.arg(folder).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        code.creation_flags(0x0800_0000);
+    }
+    if code.status().is_ok_and(|status| status.success()) {
+        return "Opened in VS Code.".into();
+    }
+    match tauri_plugin_opener::open_path(folder, None::<&str>) {
+        Ok(()) => "VS Code didn't open, so the folder opened instead.".into(),
+        Err(error) => format!("Couldn't open the lab folder: {error}"),
+    }
+}
+
+fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path().app_data_dir().map(|dir| dir.join("labs")).map_err(|error| error.to_string())
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String {
+    use tauri::Manager;
+    let step = usize::try_from(arguments["step"].as_u64().unwrap_or_default()).unwrap_or_default();
+    let lab: NewLab = match serde_json::from_value(arguments.clone()) {
+        Ok(lab) => lab,
+        Err(error) => return format!("The lab's fields didn't parse: {error}"),
+    };
+    if let Err(problem) = check_shape(&lab).and_then(|()| text_filter(&lab)) {
+        return problem;
+    }
+    let Some(python) = find_python() else {
+        return NO_PYTHON.into();
+    };
+    let topic = crate::learning::read(app).ok().and_then(|learning| learning.topics.into_iter().find(|topic| topic.id == learning.active));
+    let Some(topic) = topic.filter(|topic| step >= 1 && step <= topic.steps.len()) else {
+        return format!("There is no step {step} on the open topic. Call open_learning first.");
+    };
+    let (Ok(labs), Ok(documents)) = (data_dir(app), app.path().document_dir()) else {
+        return "Couldn't find the folders to put the lab in.".into();
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let folder = lab_folder(&documents.join("VoiceFlow Labs"), &topic.title, step, &lab.title);
+    let private = labs.join(&id);
+    let checked = {
+        let (lab, folder, private, scratch) = (lab.clone(), folder.clone(), private.clone(), labs.join("scratch"));
+        tokio::task::spawn_blocking(move || {
+            ast_check(&python, &lab)?;
+            verify(&python, &scratch, &lab)?;
+            write_lab(&folder, &private, &lab)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+    };
+    if let Err(problem) = checked {
+        return format!("Not handed out: {problem}");
+    }
+    let record = Lab {
+        id,
+        title: lab.title.trim().to_owned(),
+        story: lab.story.trim().to_owned(),
+        task: lab.task.trim().to_owned(),
+        folder: folder.to_string_lossy().into_owned(),
+        files: lab.files.iter().map(|file| file.name.clone()).collect(),
+        created: now(),
+        runs: Vec::new(),
+    };
+    let saved = crate::learning::update(app, |learning| {
+        let topic = learning.topics.iter_mut().find(|saved| saved.id == topic.id).ok_or("That topic was removed.")?;
+        topic.focus = step;
+        topic.steps.get_mut(step - 1).ok_or("That step was removed.")?.labs.push(record);
+        Ok(())
+    });
+    if let Err(problem) = saved {
+        return problem;
+    }
+    let opened = open_in_editor(&folder);
+    let _ = crate::learning::show(app);
+    format!("{opened} The lab is at {}. Story: {} Task: {} Tell the story in two sentences and the task in one.", folder.display(), lab.story.trim(), lab.task.trim())
+}
+
+async fn test_run(app: &tauri::AppHandle, graded: bool) -> String {
+    let Some((topic, step, lab)) = crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) else {
+        return "There's no lab yet. Build one with create_lab.".into();
+    };
+    let Some(python) = find_python() else {
+        return NO_PYTHON.into();
+    };
+    let Ok(labs) = data_dir(app) else {
+        return "Couldn't find the lab's private files.".into();
+    };
+    let (folder, private, files, scratch) = (PathBuf::from(&lab.folder), labs.join(&lab.id), lab.files.clone(), labs.join("scratch"));
+    let mut run = tokio::task::spawn_blocking(move || lab_run(&python, &folder, &private, &files, &scratch, graded, LIMIT))
+        .await
+        .unwrap_or_else(|error| LabRun { output: error.to_string(), ..LabRun::default() });
+    run.at = now();
+    let failing = failing_tests(&run.output);
+    let output = std::mem::take(&mut run.output);
+    // A grade keeps only the result lines, so hidden test code isn't stored or shown.
+    run.output = if graded { output.lines().filter(|line| line.contains(" ... ")).collect::<Vec<_>>().join("\n") } else { output.clone() };
+    let (passed, total, timed_out, score) = (run.passed, run.total, run.timed_out, percent(&run));
+    let saved = crate::learning::update(app, |learning| {
+        let step = learning.topics.iter_mut().find(|saved| saved.id == topic).and_then(|topic| topic.steps.get_mut(step - 1)).ok_or("The lab's step is gone.")?;
+        let lab = step.labs.iter_mut().find(|saved| saved.id == lab.id).ok_or("The lab is gone.")?;
+        lab.runs.push(run);
+        Ok(())
+    });
+    if let Err(problem) = saved {
+        return problem;
+    }
+    if timed_out {
+        return format!("The tests were stopped after {} seconds: the code probably has a loop that never ends.", LIMIT.as_secs());
+    }
+    if total == 0 {
+        return crate::resume::as_reference("the lab's test output (it didn't get to run any tests)", &tail(&output));
+    }
+    if graded {
+        let verdict = if score >= crate::learning::PASS_PERCENT { "the step is passed" } else { "not passed yet (75% needed)" };
+        let failing = if failing.is_empty() { String::new() } else { format!(" Failing: {}.", failing.join(", ")) };
+        format!("Graded: {passed}/{total} tests ({score}%), {verdict}.{failing} Say the score and one tip; don't reveal the hidden tests' code.")
+    } else {
+        format!("Visible tests: {passed}/{total} passed.\n{}", crate::resume::as_reference("the lab's test output, from the user's code", &output))
+    }
+}
+
+/// Runs a lab tool, or None when the name isn't one of them.
+pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Value) -> Option<String> {
+    Some(match name {
+        "create_lab" => create(app, arguments).await,
+        "run_lab_tests" => test_run(app, false).await,
+        "grade_lab" => test_run(app, true).await,
+        "open_lab" => match crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) {
+            Some((_, _, lab)) => open_in_editor(Path::new(&lab.folder)),
+            None => "There's no lab yet. Build one with create_lab.".into(),
+        },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn good_lab() -> NewLab {
+        NewLab {
+            title: "Fix the customer search".into(),
+            story: "Acme's support tool can't find customers by name.".into(),
+            task: "Make find_customer return the customer whose name matches, ignoring case.".into(),
+            files: vec![LabFile { name: "customers.py".into(), content: "def find_customer(customers, name):\n    return None\n".into() }],
+            visible_tests: "import unittest\nfrom customers import find_customer\n\nclass Visible(unittest.TestCase):\n    def test_exact(self):\n        self.assertEqual(find_customer(['Ann', 'Bo'], 'Bo'), 'Bo')\n\n    def test_case(self):\n        self.assertEqual(find_customer(['Ann'], 'ann'), 'Ann')\n".into(),
+            hidden_tests: "import unittest\nfrom customers import find_customer\n\nclass Hidden(unittest.TestCase):\n    def test_missing(self):\n        self.assertIsNone(find_customer(['Ann'], 'Zed'))\n\n    def test_empty(self):\n        self.assertIsNone(find_customer([], 'Ann'))\n".into(),
+            solution: vec![LabFile {
+                name: "customers.py".into(),
+                content: "def find_customer(customers, name):\n    for customer in customers:\n        if customer.lower() == name.lower():\n            return customer\n    return None\n".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn file_names_and_sizes() {
+        assert_eq!(check_shape(&good_lab()), Ok(()));
+        let with = |change: fn(&mut NewLab)| {
+            let mut lab = good_lab();
+            change(&mut lab);
+            check_shape(&lab)
+        };
+        assert!(with(|lab| lab.files[0].name = "../evil.py".into()).is_err());
+        assert!(with(|lab| lab.files[0].name = "Customers.py".into()).is_err());
+        assert!(with(|lab| lab.files[0].name = "notes.txt".into()).is_err());
+        assert!(with(|lab| lab.files[0].name = "test_customers.py".into()).is_err(), "test_ names are the tests'");
+        assert!(with(|lab| lab.solution[0].name = "other.py".into()).unwrap_err().contains("same"));
+        assert!(with(|lab| lab.files = (0..7).map(|n| LabFile { name: format!("m{n}.py"), content: String::new() }).collect()).is_err());
+        assert!(with(|lab| lab.hidden_tests = " ".into()).is_err());
+        assert!(with(|lab| lab.story.clear()).is_err());
+        assert!(with(|lab| lab.files[0].content = "x".repeat(40_001)).unwrap_err().contains("40"));
+    }
+
+    #[test]
+    fn text_filter_catches_obvious_calls() {
+        assert_eq!(text_filter(&good_lab()), Ok(()));
+        let mut lab = good_lab();
+        lab.hidden_tests.push_str("\nopen('C:/x', 'w')\n");
+        assert!(text_filter(&lab).unwrap_err().contains("open("));
+        let mut lab = good_lab();
+        lab.solution[0].content.push_str("\n__import__('os')\n");
+        assert!(text_filter(&lab).is_err());
+    }
+
+    #[test]
+    fn parses_unittest_output() {
+        assert_eq!(parse_unittest("test_a ... ok\n----\nRan 4 tests in 0.001s\n\nOK\n"), (4, 4));
+        assert_eq!(parse_unittest("Ran 5 tests in 0.01s\n\nFAILED (failures=2, errors=1)\n"), (2, 5));
+        assert_eq!(parse_unittest("Ran 3 tests in 0.01s\n\nFAILED (errors=3)\n"), (0, 3));
+        assert_eq!(parse_unittest("Ran 2 tests in 0.0s\n\nOK (skipped=1)\n"), (2, 2));
+        assert_eq!(parse_unittest("Traceback: ImportError"), (0, 0));
+        assert_eq!(parse_unittest("Ran 1 test in 0.0s\n\nFAILED (failures=9)\n"), (0, 1), "never negative");
+    }
+
+    #[test]
+    fn lab_folders_never_overwrite() {
+        assert_eq!(slug("Data Structures & Algorithms!"), "data-structures-algorithms");
+        assert_eq!(slug("  "), "lab");
+        let base = std::env::temp_dir().join(format!("voiceflow-labs-{}", uuid::Uuid::new_v4()));
+        let first = lab_folder(&base, "Help desk", 3, "Fix the search");
+        assert_eq!(first, base.join("help-desk").join("03-fix-the-search"));
+        std::fs::create_dir_all(&first).unwrap();
+        assert_eq!(lab_folder(&base, "Help desk", 3, "Fix the search"), base.join("help-desk").join("03-fix-the-search-2"));
+        std::fs::create_dir_all(base.join("help-desk").join("03-fix-the-search-2")).unwrap();
+        assert_eq!(lab_folder(&base, "Help desk", 3, "Fix the search"), base.join("help-desk").join("03-fix-the-search-3"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("voiceflow-lab-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Python is needed for these; skip quietly on a machine without it.
+    fn python_or_skip() -> Option<Vec<String>> {
+        let python = find_python();
+        if python.is_none() {
+            eprintln!("skipped: no Python on PATH");
+        }
+        python
+    }
+
+    #[test]
+    fn ast_checker_refuses_escapes_and_allows_plain_code() {
+        let Some(python) = python_or_skip() else { return };
+        assert_eq!(ast_check(&python, &good_lab()), Ok(()));
+        let mut plain = good_lab();
+        plain.solution[0].content = "from collections import deque\nclass Queue:\n    def __init__(self):\n        self.items = deque()\n    def __len__(self):\n        return len(self.items)\n\ndef find_customer(customers, name):\n    return next((c for c in customers if c.lower() == name.lower()), None)\n\nif __name__ == \"__main__\":\n    print(Queue())\n".into();
+        assert_eq!(ast_check(&python, &plain), Ok(()));
+        for evil in [
+            "x = ().__class__.__base__.__subclasses__()",
+            "import os",
+            "from subprocess import run",
+            "import importlib",
+            "f = eval",
+            "b = __builtins__",
+            "v = vars()",
+            "from . import thing",
+            "def broken(:",
+        ] {
+            let mut lab = good_lab();
+            lab.hidden_tests.push_str(&format!("\n{evil}\n"));
+            assert!(ast_check(&python, &lab).is_err(), "let through: {evil}");
+        }
+    }
+
+    #[test]
+    fn runner_counts_and_times_out() {
+        let Some(python) = python_or_skip() else { return };
+        let dir = scratch();
+        std::fs::write(dir.join("test_mix.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n    def test_bad(self):\n        self.assertEqual(1, 2)\n").unwrap();
+        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+        assert_eq!((run.passed, run.total, run.timed_out), (1, 2, false), "{}", run.output);
+        assert!(run.output.contains("test_bad"));
+        assert!(!dir.join("__pycache__").exists(), "no bytecode left behind");
+        std::fs::write(dir.join("test_mix.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_forever(self):\n        while True:\n            pass\n").unwrap();
+        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(2));
+        assert!(run.timed_out);
+        assert_eq!(run.passed, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lab_is_verified_before_it_is_written() {
+        let Some(python) = python_or_skip() else { return };
+        let root = scratch();
+        assert_eq!(verify(&python, &root, &good_lab()), Ok(()));
+        let mut wrong = good_lab();
+        wrong.hidden_tests = wrong.hidden_tests.replace("assertIsNone(find_customer([], 'Ann'))", "assertEqual(find_customer([], 'Ann'), 'Ann')");
+        assert!(verify(&python, &root, &wrong).unwrap_err().contains("solution"));
+        let mut easy = good_lab();
+        easy.files = easy.solution.clone();
+        assert!(verify(&python, &root, &easy).unwrap_err().contains("starter"));
+        let mut few = good_lab();
+        few.hidden_tests = "import unittest\n".into();
+        few.visible_tests = "import unittest\nfrom customers import find_customer\nclass V(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(find_customer(['A'], 'a'), 'A')\n".into();
+        assert!(verify(&python, &root, &few).unwrap_err().contains("3 tests"));
+
+        let folder = root.join("lab");
+        let private = root.join("private");
+        write_lab(&folder, &private, &good_lab()).unwrap();
+        assert!(folder.join("README.md").exists() && folder.join("customers.py").exists() && folder.join("test_visible.py").exists());
+        assert!(!folder.join("test_hidden.py").exists() && !folder.join("solution").exists(), "hidden tests and solution stay private");
+        assert!(private.join("test_hidden.py").exists() && private.join("solution").join("customers.py").exists());
+        // The user "fixes" the visible tests instead of the code: grading uses the private copy.
+        std::fs::write(folder.join("test_visible.py"), "import unittest\n").unwrap();
+        let graded = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), true, std::time::Duration::from_secs(20));
+        assert_eq!((graded.passed, graded.total), (2, 4), "{}", graded.output);
+        // Then really fixes it.
+        std::fs::write(folder.join("customers.py"), &good_lab().solution[0].content).unwrap();
+        let graded = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), true, std::time::Duration::from_secs(20));
+        assert_eq!((graded.passed, graded.total), (4, 4));
+        let check = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), false, std::time::Duration::from_secs(20));
+        assert_eq!((check.passed, check.total), (2, 2), "a check runs the visible tests only");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_graded_lab_can_pass_a_step() {
+        let run = |graded, passed, total| LabRun { graded, passed, total, ..LabRun::default() };
+        let mut step = crate::learning::Step::default();
+        assert_eq!(best(&step), None);
+        step.labs.push(Lab { runs: vec![run(false, 11, 11), run(true, 6, 11)], ..Lab::default() });
+        assert_eq!(best(&step), Some(55), "checks don't count, only grades");
+        assert_eq!(crate::learning::status(&step), "practising");
+        step.labs.push(Lab { runs: vec![run(true, 9, 11)], ..Lab::default() });
+        assert_eq!(percent(&run(true, 9, 11)), 82);
+        assert_eq!(percent(&run(true, 0, 0)), 0);
+        assert_eq!(crate::learning::status(&step), "passed");
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::{failing_tests, open_lab, tools, Lab, PROMPT};
+    use crate::learning::{Learning, Step, Topic};
+
+    #[test]
+    fn lab_tools_and_prompt() {
+        let names: Vec<String> = tools().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["create_lab", "run_lab_tests", "grade_lab", "open_lab"]);
+        assert!(PROMPT.contains("create_lab") && PROMPT.contains("run_lab_tests"));
+    }
+
+    #[test]
+    fn the_open_lab_is_the_focused_steps_newest_then_the_newest_anywhere() {
+        let lab = |id: &str, created: &str| Lab { id: id.into(), created: created.into(), ..Lab::default() };
+        let mut learning = Learning {
+            active: "b".into(),
+            topics: vec![
+                Topic { id: "a".into(), steps: vec![Step { labs: vec![lab("a1", "t9")], ..Step::default() }], ..Topic::default() },
+                Topic { id: "b".into(), focus: 2, steps: vec![Step { labs: vec![lab("b1", "t5")], ..Step::default() }, Step { labs: vec![lab("b2", "t1"), lab("b3", "t2")], ..Step::default() }], ..Topic::default() },
+            ],
+            ..Learning::default()
+        };
+        assert_eq!(open_lab(&learning).map(|(topic, step, lab)| (topic, step, lab.id)), Some(("b".into(), 2, "b3".into())));
+        learning.topics[1].focus = 0;
+        assert_eq!(open_lab(&learning).map(|(_, _, lab)| lab.id), Some("a1".into()));
+        assert!(open_lab(&Learning::default()).is_none());
+    }
+
+    #[test]
+    fn grades_name_failing_tests_without_hidden_code() {
+        let output = "test_case (test_visible.Visible.test_case) ... FAIL\ntest_exact (test_visible.Visible.test_exact) ... ok\ntest_empty (test_hidden.Hidden.test_empty) ... ERROR\n\n======\nFAIL: test_case\nTraceback:\n  File \"test_hidden.py\", line 7, in test_empty\n    self.assertIsNone(find_customer([], 'Ann'))\n";
+        assert_eq!(failing_tests(output), ["test_case (visible)", "test_empty (hidden)"]);
+    }
+}

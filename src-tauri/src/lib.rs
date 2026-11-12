@@ -18,6 +18,7 @@ mod launcher;
 mod jobs;
 mod learning;
 mod lessons;
+mod labs;
 mod notes;
 mod resume;
 mod personality;
@@ -348,6 +349,7 @@ pub fn run() {
             commands::learning_answer,
             commands::learning_explain,
             commands::learning_image,
+            commands::learning_open_lab,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

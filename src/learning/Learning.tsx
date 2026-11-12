@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, ExternalLink, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { events, isTauri, native, type LearningAttempt, type LearningQuiz, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
+import { events, isTauri, native, type LabRun, type LearningAttempt, type LearningQuiz, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
 
 /** Same rubric and pass mark as learning.rs. */
 const RUBRIC: Record<ScenarioKind, string[]> = {
@@ -20,8 +20,20 @@ function best(step: LearningStep): number | null {
   return step.attempts.length ? Math.max(...step.attempts.map(percent)) : null;
 }
 
+/** Like labs.rs's `percent`. */
+function runPercent(run: LabRun): number {
+  return run.total ? Math.floor((Math.min(run.passed, run.total) * 100 + Math.floor(run.total / 2)) / run.total) : 0;
+}
+
+function labBest(step: LearningStep): number | null {
+  const graded = (step.labs ?? []).flatMap((lab) => lab.runs).filter((run) => run.graded);
+  return graded.length ? Math.max(...graded.map(runPercent)) : null;
+}
+
+/** A step passes with a good scenario or a good lab grade, as in learning.rs. */
 function status(step: LearningStep): "not started" | "practising" | "passed" {
-  const score = best(step);
+  const scores = [best(step), labBest(step)].filter((score): score is number => score !== null);
+  const score = scores.length ? Math.max(...scores) : null;
   return score === null ? "not started" : score >= PASS_PERCENT ? "passed" : "practising";
 }
 
@@ -37,12 +49,14 @@ export interface LearningActions {
   /** Resolves true when Flow heard it in a live call. */
   explain: (topic: string, step: number, answer: string) => Promise<boolean>;
   image: (url: string) => Promise<string>;
+  openLab: (topic: string, step: number) => Promise<void>;
 }
 
 const nativeActions: LearningActions = {
   answer: native.learningAnswer,
   explain: native.learningExplain,
   image: native.learningImage,
+  openLab: native.learningOpenLab,
 };
 
 /** A lesson picture, fetched as a data URL (the window can't load web images). */
@@ -144,6 +158,39 @@ function QuizPanel({ topic, step, quiz, actions }: { topic: string; step: number
   );
 }
 
+function LabCard({ topic, step, lab, actions }: { topic: string; step: number; lab: NonNullable<LearningStep["labs"]>[number]; actions: LearningActions }) {
+  const last = lab.runs[lab.runs.length - 1];
+  const failing = last ? last.output.split("\n").filter((line) => / \.\.\. (FAIL|ERROR)$/.test(line)).map((line) => line.split(" ")[0]) : [];
+  return (
+    <section className="learning__card" aria-label="Lab">
+      <h2>Lab · step {step}</h2>
+      <p className="learning__brief">
+        <strong>{lab.title}</strong>
+      </p>
+      <p className="learning__rubric">{lab.story}</p>
+      <p className="learning__rubric">Task: {lab.task}</p>
+      <div className="learning__lab-actions">
+        <button type="button" className="learning__send" onClick={() => void actions.openLab(topic, step).catch(() => undefined)}>
+          Open in VS Code
+        </button>
+        <span className="learning__path" title={lab.folder}>
+          {lab.folder.split(/[\\/]/).pop()}
+        </span>
+      </div>
+      {last && (
+        <p className="learning__feedback">
+          {last.timedOut
+            ? "Last run stopped: a loop never ended."
+            : last.graded
+              ? `Graded ${last.passed}/${last.total} (${runPercent(last)}%)`
+              : `Visible tests ${last.passed}/${last.total}`}
+          {failing.length > 0 && ` · failing: ${failing.join(", ")}`}
+        </p>
+      )}
+    </section>
+  );
+}
+
 /** The learning store, kept live as Flow changes it. */
 function useLearning(): LearningStore | null {
   const [store, setStore] = useState<LearningStore | null>(null);
@@ -210,6 +257,7 @@ export function LearningView({ store, actions = nativeActions }: { store: Learni
                           Quiz {rightCount(step.quiz)}/{step.quiz.questions.length}
                         </span>
                       )}
+                      {labBest(step) !== null && <span className="learning__badge">Lab {labBest(step)}%</span>}
                       {score !== null && <span className="learning__score">{score}%</span>}
                     </button>
                     {open === index && <p className="learning__summary">{step.summary}</p>}
@@ -247,6 +295,7 @@ export function LearningView({ store, actions = nativeActions }: { store: Learni
               </section>
             )}
             {focus?.quiz && <QuizPanel key={`${topic.id}-${topic.focus}-${focus.quiz.created}`} topic={topic.id} step={topic.focus ?? 0} quiz={focus.quiz} actions={actions} />}
+            {focus?.labs?.length ? <LabCard topic={topic.id} step={topic.focus ?? 0} lab={focus.labs[focus.labs.length - 1]} actions={actions} /> : null}
             {topic.scenario && (
               <section className="learning__card" aria-label="Scenario">
                 <h2>Scenario · step {topic.scenario.step}</h2>

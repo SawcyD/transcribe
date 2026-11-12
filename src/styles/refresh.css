@@ -584,6 +584,9 @@ html:has(.notes), html:has(.notes) body, html:has(.notes) #root { min-width: 0; 
 .learning__scores dt { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; }
 .learning__scores dd { margin: 0; font-size: 12px; color: var(--faint); }
 .learning__points { font-variant-numeric: tabular-nums; color: var(--you); }
+.learning__lab-actions { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.learning__lab-actions .learning__send { align-self: auto; }
+.learning__path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11.5px "Cascadia Code", Consolas, ui-monospace, monospace; color: var(--faint); }
 .learning__badge { flex: none; padding: 1px 7px; font-size: 10.5px; color: var(--assistant); background: color-mix(in srgb, var(--assistant) 14%, transparent); border-radius: 999px; }
 .learning__based { margin: 0 0 8px; }
 .learning__points-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 13px; line-height: 1.45; }

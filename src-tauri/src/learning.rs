@@ -86,6 +86,7 @@ pub struct Step {
     pub attempts: Vec<Attempt>,
     pub lesson: Option<crate::lessons::Lesson>,
     pub quiz: Option<crate::lessons::Quiz>,
+    pub labs: Vec<crate::labs::Lab>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -151,8 +152,9 @@ pub fn best(step: &Step) -> Option<u8> {
     step.attempts.iter().map(percent).max()
 }
 
+/// A step passes with a good scenario or a good lab grade.
 pub fn status(step: &Step) -> &'static str {
-    match best(step) {
+    match best(step).max(crate::labs::best(step)) {
         None => "not started",
         Some(score) if score >= PASS_PERCENT => "passed",
         Some(_) => "practising",
@@ -625,7 +627,7 @@ pub fn describe(topic: &Topic) -> String {
     }
     for (index, step) in topic.steps.iter().enumerate() {
         let mut score = best(step).map(|score| format!(", best {score}%")).unwrap_or_default();
-        let badges = crate::lessons::badges(step);
+        let badges = [crate::lessons::badges(step), crate::labs::badge(step)].into_iter().filter(|badge| !badge.is_empty()).collect::<Vec<_>>().join(", ");
         if !badges.is_empty() {
             score.push_str(&format!(", {badges}"));
         }
