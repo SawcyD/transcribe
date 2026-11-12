@@ -118,6 +118,8 @@ pub struct Learning {
     pub active: String,
     pub topics: Vec<Topic>,
     pub sources: Vec<Source>,
+    /// The quiz the user last worked on, which spoken answers and grades go to.
+    pub current_quiz: Option<crate::lessons::QuizRef>,
 }
 
 /// A roadmap step as Flow sends it.

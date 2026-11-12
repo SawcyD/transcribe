@@ -62,6 +62,14 @@ pub struct NewQuestion {
     pub answer: String,
 }
 
+/// Which quiz: a topic's id and a step (from 1).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuizRef {
+    pub topic: String,
+    pub step: usize,
+}
+
 /// The result of answering one question.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answered {
@@ -78,7 +86,13 @@ const LETTERS: [char; 4] = ['A', 'B', 'C', 'D'];
 
 /// The active topic's step (from 1), which becomes the window's focus.
 fn focus_step(learning: &mut Learning, step: usize) -> Result<&mut crate::learning::Step, String> {
-    let topic = crate::learning::active_mut(learning)?;
+    let active = learning.active.clone();
+    focus_step_in(learning, &active, step)
+}
+
+/// A topic's step (from 1), which becomes that topic's focus.
+fn focus_step_in<'a>(learning: &'a mut Learning, topic: &str, step: usize) -> Result<&'a mut crate::learning::Step, String> {
+    let topic = learning.topics.iter_mut().find(|saved| saved.id == topic).ok_or("That topic isn't open any more. Call open_learning.")?;
     let count = topic.steps.len();
     if step == 0 || step > count {
         return Err(format!("There is no step {step}; the roadmap has {count}."));
@@ -88,15 +102,16 @@ fn focus_step(learning: &mut Learning, step: usize) -> Result<&mut crate::learni
 }
 
 /// Starts a step's lesson with what reading its page gave: whether it could
-/// be read, and the pictures on it. Replaces any earlier lesson.
-pub fn begin_lesson(learning: &mut Learning, step: usize, from_source: bool, based_on: &str, candidates: Vec<String>) -> Result<(), String> {
+/// be read, and the pictures on it. Replaces any earlier lesson. Names the
+/// topic, since the page read is slow and the window may switch meanwhile.
+pub fn begin_lesson(learning: &mut Learning, topic: &str, step: usize, from_source: bool, based_on: &str, candidates: Vec<String>) -> Result<(), String> {
     let mut kept: Vec<String> = Vec::new();
     for url in candidates.into_iter().map(|url| url.trim().to_owned()) {
         if url.starts_with("https://") && !kept.contains(&url) && kept.len() < MAX_CANDIDATES {
             kept.push(url);
         }
     }
-    focus_step(learning, step)?.lesson = Some(Lesson { from_source, based_on: based_on.to_owned(), candidates: kept, ..Lesson::default() });
+    focus_step_in(learning, topic, step)?.lesson = Some(Lesson { from_source, based_on: based_on.to_owned(), candidates: kept, ..Lesson::default() });
     Ok(())
 }
 
@@ -136,9 +151,11 @@ pub fn set_quiz(learning: &mut Learning, step: usize, questions: Vec<NewQuestion
         let key = parse_choice(&question.answer).ok_or_else(|| format!("Question {}'s answer must be A, B, C or D.", index + 1))?;
         built.push(Question { prompt: question.question.trim().to_owned(), options, answer: Some(key), chosen: None });
     }
+    let number = step;
     let step = focus_step(learning, step)?;
     let from_source = step.lesson.as_ref().ok_or("Call start_lesson for this step first, so the quiz comes from its page.")?.from_source;
     step.quiz = Some(Quiz { from_source, questions: built, explain: Explain { prompt: explain.to_owned(), ..Explain::default() }, created: now.to_owned() });
+    learning.current_quiz = Some(QuizRef { topic: learning.active.clone(), step: number });
     Ok(())
 }
 
@@ -156,12 +173,23 @@ pub fn parse_choice(text: &str) -> Option<usize> {
     }
 }
 
-/// The quiz an answer is for: the one the window names, or else the newest
-/// quiz anywhere (so switching topics can't misfile a spoken answer).
+/// The quiz an answer is for: the one the window names (which becomes the
+/// current quiz), or else the current quiz, or else the newest anywhere. So
+/// switching topics can't misfile a spoken answer or a grade.
 fn quiz_at<'a>(learning: &'a mut Learning, at: Option<(&str, usize)>) -> Result<(usize, &'a mut Quiz), String> {
-    let (topic, step) = match at {
-        Some((id, step)) => (learning.topics.iter().position(|topic| topic.id == id), step),
-        None => learning
+    let has_quiz = |learning: &Learning, id: &str, step: usize| {
+        learning.topics.iter().find(|topic| topic.id == id).and_then(|topic| topic.steps.get(step.wrapping_sub(1))).is_some_and(|step| step.quiz.is_some())
+    };
+    if let Some((id, step)) = at {
+        if has_quiz(learning, id, step) {
+            learning.current_quiz = Some(QuizRef { topic: id.to_owned(), step });
+        }
+    }
+    let current = learning.current_quiz.clone().filter(|current| has_quiz(learning, &current.topic, current.step));
+    let (topic, step) = match (at, current) {
+        (Some((id, step)), _) => (learning.topics.iter().position(|topic| topic.id == id), step),
+        (None, Some(current)) => (learning.topics.iter().position(|topic| topic.id == current.topic), current.step),
+        (None, None) => learning
             .topics
             .iter()
             .enumerate()
@@ -374,9 +402,9 @@ async fn start_lesson(app: &tauri::AppHandle, step: usize) -> String {
     let source = crate::learning::read(app).ok().and_then(|learning| {
         let topic = learning.topics.into_iter().find(|topic| topic.id == learning.active)?;
         let step = topic.steps.get(step.checked_sub(1)?)?.clone();
-        Some((step.source_url, step.source_title))
+        Some((topic.id, step.source_url, step.source_title))
     });
-    let Some((url, title)) = source else {
+    let Some((topic, url, title)) = source else {
         return format!("There is no step {step} on the open topic. Call open_learning first.");
     };
     let read = read_page(&url).await;
@@ -384,14 +412,14 @@ async fn start_lesson(app: &tauri::AppHandle, step: usize) -> String {
         Ok((_, images)) => (true, images.clone()),
         Err(_) => (false, Vec::new()),
     };
-    if let Err(problem) = crate::learning::update(app, |learning| begin_lesson(learning, step, from_source, &url, candidates)) {
+    if let Err(problem) = crate::learning::update(app, |learning| begin_lesson(learning, &topic, step, from_source, &url, candidates)) {
         return problem;
     }
     let _ = crate::learning::show(app);
     let saved = crate::learning::read(app).ok();
     let kept = saved
         .as_ref()
-        .and_then(|learning| learning.topics.iter().find(|topic| topic.id == learning.active))
+        .and_then(|learning| learning.topics.iter().find(|saved| saved.id == topic))
         .and_then(|topic| topic.steps.get(step - 1))
         .and_then(|step| step.lesson.as_ref())
         .map(|lesson| lesson.candidates.clone())
@@ -485,7 +513,8 @@ mod tests {
     /// Help desk with a lesson started and a three-question quiz on step 2.
     fn quizzed() -> Learning {
         let mut learning = help_desk();
-        begin_lesson(&mut learning, 2, true, "https://learn.microsoft.com/b", vec!["https://learn.microsoft.com/b.png".into()]).unwrap();
+        let active = learning.active.clone();
+        begin_lesson(&mut learning, &active, 2, true, "https://learn.microsoft.com/b", vec!["https://learn.microsoft.com/b.png".into()]).unwrap();
         set_quiz(&mut learning, 2, vec![question(1, "B"), question(2, "d"), question(3, "A")], "Why can a PC show Wi-Fi but no internet?", "t1").unwrap();
         learning
     }
@@ -497,13 +526,51 @@ mod tests {
         }
     }
 
+    /// Help desk (quiz on step 2, made at t1) plus a newer DSA topic with
+    /// its own quiz (made at t5), which is now the active one.
+    fn two_quizzes() -> (Learning, String, String) {
+        let mut learning = quizzed();
+        let help = learning.topics[0].id.clone();
+        add_sources(&mut learning, vec![Source { title: "DSA".into(), url: "https://roadmap.sh/dsa".into() }]);
+        let steps = ["Arrays", "Trees", "Graphs"].iter().map(|title| NewStep { title: (*title).into(), summary: "s".into(), source_url: "https://roadmap.sh/dsa".into() }).collect();
+        save_roadmap(&mut learning, "DSA", "", steps, "t4").unwrap();
+        let dsa = learning.topics[1].id.clone();
+        begin_lesson(&mut learning, &dsa, 1, true, "https://roadmap.sh/dsa", vec![]).unwrap();
+        set_quiz(&mut learning, 1, vec![question(1, "A"), question(2, "A"), question(3, "A")], "Explain arrays", "t5").unwrap();
+        (learning, help, dsa)
+    }
+
+    #[test]
+    fn flow_grades_the_quiz_the_user_last_worked_on() {
+        let (mut learning, help, _) = two_quizzes();
+        explain(&mut learning, Some((&help, 2)), "No DHCP lease", None).unwrap();
+        let summary = explain(&mut learning, None, "", Some((3, "Spot on"))).unwrap();
+        assert!(summary.contains("step 2"), "{summary}");
+        assert_eq!(learning.topics[0].steps[1].quiz.as_ref().unwrap().explain.points, Some(3));
+        assert_eq!(learning.topics[1].steps[0].quiz.as_ref().unwrap().explain.points, None);
+        // A spoken answer follows the same quiz until another one is touched.
+        assert_eq!(answer(&mut learning, None, 1, 1).unwrap().step, 2);
+    }
+
+    #[test]
+    fn a_slow_page_read_saves_the_lesson_on_the_topic_it_started_on() {
+        let (mut learning, help, dsa) = two_quizzes();
+        assert_eq!(learning.active, dsa);
+        begin_lesson(&mut learning, &help, 3, true, "https://www.comptia.org/c", vec![]).unwrap();
+        assert!(learning.topics[0].steps[2].lesson.is_some());
+        assert_eq!(learning.topics[0].focus, 3);
+        assert!(learning.topics[1].steps[2].lesson.is_none());
+        assert!(begin_lesson(&mut learning, "gone", 1, true, "", vec![]).is_err());
+    }
+
     #[test]
     fn a_lesson_needs_3_to_6_points_and_pictures_from_its_page() {
         let mut learning = help_desk();
         let points = |n: usize| (0..n).map(|i| format!("Point {i}")).collect::<Vec<_>>();
         assert!(fill_lesson(&mut learning, 2, points(3), vec![]).unwrap_err().contains("start_lesson"));
         let candidates = vec!["https://x.org/1.png".into(), "http://x.org/2.png".into(), "https://x.org/1.png".into()];
-        begin_lesson(&mut learning, 2, true, "https://learn.microsoft.com/b", candidates).unwrap();
+        let active = learning.active.clone();
+        begin_lesson(&mut learning, &active, 2, true, "https://learn.microsoft.com/b", candidates).unwrap();
         let topic = &learning.topics[0];
         assert_eq!(topic.focus, 2);
         assert_eq!(topic.steps[1].lesson.as_ref().unwrap().candidates, ["https://x.org/1.png"], "https only, no repeats");
@@ -521,7 +588,8 @@ mod tests {
         let mut learning = help_desk();
         let three = || vec![question(1, "A"), question(2, "B"), question(3, "C")];
         assert!(set_quiz(&mut learning, 1, three(), "Explain", "t").unwrap_err().contains("start_lesson"));
-        begin_lesson(&mut learning, 1, false, "", vec![]).unwrap();
+        let active = learning.active.clone();
+        begin_lesson(&mut learning, &active, 1, false, "", vec![]).unwrap();
         assert!(set_quiz(&mut learning, 1, vec![question(1, "A"), question(2, "B")], "Explain", "t").is_err(), "too few");
         assert!(set_quiz(&mut learning, 1, (0..6).map(|n| question(n, "A")).collect(), "Explain", "t").is_err(), "too many");
         assert!(set_quiz(&mut learning, 1, vec![question(1, "E"), question(2, "B"), question(3, "C")], "Explain", "t").is_err(), "bad key");
