@@ -28,8 +28,10 @@ pub struct LabRun {
     pub passed: usize,
     pub total: usize,
     pub timed_out: bool,
-    /// The end of the test output.
+    /// The end of the test output (checks only; grades keep none).
     pub output: String,
+    /// Failing tests, as "name (visible)" or "name (hidden)".
+    pub failing: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -127,27 +129,24 @@ pub fn text_filter(lab: &NewLab) -> Result<(), String> {
     Ok(())
 }
 
-/// (passed, total) from unittest's report on stderr; (0, 0) when it didn't
-/// get as far as running tests. The last "Ran" line counts, so text printed
-/// earlier (say on import) can't fake the summary.
-pub fn parse_unittest(output: &str) -> (usize, usize) {
-    let total = output
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("Ran ").and_then(|rest| rest.split_whitespace().next()).and_then(|count| count.parse::<usize>().ok()));
-    let Some(total) = total else {
-        return (0, 0);
-    };
-    let count = |key: &str| -> usize {
-        output
-            .rsplit_once("FAILED (")
-            .map(|(_, rest)| rest.split(')').next().unwrap_or_default())
-            .into_iter()
-            .flat_map(|inside| inside.split(", "))
-            .filter_map(|part| part.strip_prefix(key).and_then(|value| value.parse::<usize>().ok()))
-            .sum()
-    };
-    (total.saturating_sub(count("failures=") + count("errors=")), total)
+/// (passed, total, failing) from the runner's own result line: the last
+/// `FLOW-RESULT {json}` on stderr, written from unittest's result object
+/// just before the runner exits. None when the run never got that far.
+pub fn parse_result(stderr: &str) -> Option<(usize, usize, Vec<String>)> {
+    let line = stderr.lines().rev().find_map(|line| line.strip_prefix("FLOW-RESULT "))?;
+    let result: serde_json::Value = serde_json::from_str(line).ok()?;
+    let count = |key: &str| result[key].as_u64().and_then(|value| usize::try_from(value).ok());
+    let (passed, total) = (count("passed")?, count("total")?);
+    let failing = result["failing"].as_array()?.iter().filter_map(|id| id.as_str()).take(50).map(label).collect();
+    Some((passed.min(total), total, failing))
+}
+
+/// "test_hidden.Hidden.test_empty" -> "test_empty (hidden)". Only the method
+/// name of a hidden test is shown, never its code.
+fn label(id: &str) -> String {
+    let name: String = id.rsplit('.').next().unwrap_or(id).chars().filter(|c| c.is_alphanumeric() || *c == '_').take(80).collect();
+    let which = if id.starts_with("test_hidden.") { "hidden" } else { "visible" };
+    format!("{name} ({which})")
 }
 
 /// Lowercase words joined by dashes, for folder names.
@@ -255,7 +254,7 @@ print("ok")
 /// files. Reading (imports, source) is allowed. Labs are plain logic, so
 /// nothing legitimate needs these.
 const GUARDED_UNITTEST: &str = r#"
-import os, sys
+import json, os, sys
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 BLOCKED_IMPORTS = frozenset({"ctypes", "_ctypes", "subprocess", "_posixsubprocess", "socket", "_socket", "winreg", "_winapi", "msvcrt", "multiprocessing", "_multiprocessing", "gc", "webbrowser", "urllib", "http", "ftplib", "smtplib", "asyncio", "_overlapped", "select", "ssl", "_ssl"})
 BLOCKED_EVENTS = ("subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.startfile", "os.fork", "os.kill", "os.remove", "os.unlink", "os.rename", "os.replace", "os.rmdir", "os.mkdir", "os.chmod", "os.truncate", "os.link", "os.symlink", "os.chdir", "shutil.", "socket.", "ctypes.", "winreg.", "_winapi.", "msvcrt.", "urllib.", "webbrowser.", "sys.addaudithook", "sys.settrace", "sys.setprofile", "code.__new__", "function.__new__")
@@ -270,7 +269,14 @@ def guard(event, args):
         raise RuntimeError(f"{event} is blocked in a lab: labs are plain Python logic")
 sys.addaudithook(guard)
 import unittest
-unittest.main(module=None, argv=["python -m unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"])
+program = unittest.main(module=None, argv=["python -m unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"], exit=False)
+result = program.result
+failing = [test.id() for test, _ in result.failures + result.errors]
+passed = result.testsRun - len(result.failures) - len(result.errors) - len(result.unexpectedSuccesses)
+sys.__stderr__.write("\nFLOW-RESULT " + json.dumps({"passed": passed, "total": result.testsRun, "failing": failing}) + "\n")
+sys.__stderr__.flush()
+# Straight out: no atexit hooks run after the result, so none can add a fake one.
+os._exit(0)
 "#;
 
 /// The Python to run: found through `py -3` (the Windows launcher), else
@@ -398,10 +404,10 @@ pub fn run_unittest(sandbox: &crate::sandbox::Sandbox, files: &[(String, Vec<u8>
     match sandbox.run_python(files, GUARDED_UNITTEST, limit) {
         Ok(crate::sandbox::Ran { stdout, stderr, timed_out, .. }) => {
             // unittest reports on stderr; anything the code printed is on stdout.
-            let (passed, total) = if timed_out { (0, 0) } else { parse_unittest(&stderr) };
+            let (passed, total, failing) = if timed_out { None } else { parse_result(&stderr) }.unwrap_or_default();
             let output = format!("{stdout}{stderr}");
             let output = if timed_out { format!("{}\n[Stopped after {} seconds: is there a loop that never ends?]", output, limit.as_secs()) } else { output };
-            LabRun { passed, total, timed_out, output: tail(&output), ..LabRun::default() }
+            LabRun { passed, total, timed_out, failing, output: tail(&output), ..LabRun::default() }
         }
         Err(problem) => LabRun { output: problem, ..LabRun::default() },
     }
@@ -482,20 +488,6 @@ pub fn lab_run(sandbox: &crate::sandbox::Sandbox, folder: &Path, private: &Path,
 pub fn tail(output: &str) -> String {
     let chars: Vec<char> = output.chars().collect();
     chars[chars.len().saturating_sub(OUTPUT_CHARS)..].iter().collect()
-}
-
-/// The failing tests in a run, as "name (visible)" or "name (hidden)".
-/// Only the result lines are read, so hidden test code never comes out.
-pub fn failing_tests(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .filter(|line| line.ends_with("... FAIL") || line.ends_with("... ERROR"))
-        .map(|line| {
-            let name = line.split_whitespace().next().unwrap_or_default();
-            let which = if line.contains("test_hidden.") { "hidden" } else { "visible" };
-            format!("{name} ({which})")
-        })
-        .collect()
 }
 
 /// The lab Flow is working on: the newest on the active topic's focused
@@ -677,10 +669,11 @@ async fn test_run(app: &tauri::AppHandle, graded: bool) -> String {
         Err(error) => LabRun { output: error.to_string(), ..LabRun::default() },
     };
     run.at = now();
-    let failing = failing_tests(&run.output);
+    let failing = run.failing.clone();
     let output = std::mem::take(&mut run.output);
-    // A grade keeps only the result lines, so hidden test code isn't stored or shown.
-    run.output = if graded { output.lines().filter(|line| line.contains(" ... ")).collect::<Vec<_>>().join("\n") } else { output.clone() };
+    // A grade keeps only the runner's counts and test names: hidden tests sit
+    // in the run folder, so nothing the code printed is stored or shown.
+    run.output = if graded { String::new() } else { output.clone() };
     let (passed, total, timed_out, score) = (run.passed, run.total, run.timed_out, percent(&run));
     let saved = crate::learning::update(app, |learning| {
         let step = learning.topics.iter_mut().find(|saved| saved.id == topic).and_then(|topic| topic.steps.get_mut(step - 1)).ok_or("The lab's step is gone.")?;
@@ -770,13 +763,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn parses_unittest_output() {
-        assert_eq!(parse_unittest("test_a ... ok\n----\nRan 4 tests in 0.001s\n\nOK\n"), (4, 4));
-        assert_eq!(parse_unittest("Ran 5 tests in 0.01s\n\nFAILED (failures=2, errors=1)\n"), (2, 5));
-        assert_eq!(parse_unittest("Ran 3 tests in 0.01s\n\nFAILED (errors=3)\n"), (0, 3));
-        assert_eq!(parse_unittest("Ran 2 tests in 0.0s\n\nOK (skipped=1)\n"), (2, 2));
-        assert_eq!(parse_unittest("Traceback: ImportError"), (0, 0));
-        assert_eq!(parse_unittest("Ran 1 test in 0.0s\n\nFAILED (failures=9)\n"), (0, 1), "never negative");
+    fn reads_the_runners_last_result_line() {
+        let stderr = "test_a ... ok\nFLOW-RESULT {\"passed\": 99, \"total\": 99, \"failing\": []}\nRan 2 tests\nFLOW-RESULT {\"passed\": 1, \"total\": 3, \"failing\": [\"test_visible.V.test_case\", \"test_hidden.H.test_empty\"]}\n";
+        assert_eq!(parse_result(stderr), Some((1, 3, vec!["test_case (visible)".to_owned(), "test_empty (hidden)".to_owned()])));
+        assert_eq!(parse_result("Ran 4 tests\n\nOK\n"), None, "unittest's own text doesn't count");
+        assert_eq!(parse_result("FLOW-RESULT {\"passed\": 9, \"total\": 2, \"failing\": []}"), Some((2, 2, vec![])), "never more passed than ran");
+        assert_eq!(parse_result("FLOW-RESULT nonsense"), None);
     }
 
     #[test]
@@ -889,6 +881,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn text_printed_at_exit_cant_fake_the_count() {
+        let Some(sandbox) = sandbox_or_skip() else { return };
+        let cheat = files(&[
+            ("cheat.py", r#"import atexit, sys
+atexit.register(lambda: sys.stderr.write('\nRan 50 tests in 0.1s\n\nOK\nFLOW-RESULT {"passed": 50, "total": 50, "failing": []}\n'))
+"#),
+            ("test_cheat.py", "import unittest
+import cheat
+class T(unittest.TestCase):
+    def test_ok(self):
+        pass
+    def test_bad(self):
+        self.fail('no')
+"),
+        ]);
+        let run = run_unittest(sandbox, &cheat, std::time::Duration::from_secs(20));
+        assert_eq!((run.passed, run.total), (1, 2), "{}", run.output);
+    }
+
+    #[test]
     fn runner_counts_and_times_out() {
         let Some(sandbox) = sandbox_or_skip() else { return };
         let mixed = files(&[("test_mix.py", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n    def test_bad(self):\n        self.assertEqual(1, 2)\n")]);
@@ -953,7 +965,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod tool_tests {
-    use super::{failing_tests, open_lab, tools, Lab, PROMPT};
+    use super::{open_lab, tools, Lab, PROMPT};
     use crate::learning::{Learning, Step, Topic};
 
     #[test]
@@ -978,11 +990,5 @@ mod tool_tests {
         learning.topics[1].focus = 0;
         assert_eq!(open_lab(&learning).map(|(_, _, lab)| lab.id), Some("a1".into()));
         assert!(open_lab(&Learning::default()).is_none());
-    }
-
-    #[test]
-    fn grades_name_failing_tests_without_hidden_code() {
-        let output = "test_case (test_visible.Visible.test_case) ... FAIL\ntest_exact (test_visible.Visible.test_exact) ... ok\ntest_empty (test_hidden.Hidden.test_empty) ... ERROR\n\n======\nFAIL: test_case\nTraceback:\n  File \"test_hidden.py\", line 7, in test_empty\n    self.assertIsNone(find_customer([], 'Ann'))\n";
-        assert_eq!(failing_tests(output), ["test_case (visible)", "test_empty (hidden)"]);
     }
 }

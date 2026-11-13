@@ -7,6 +7,10 @@
 
 use std::path::{Path, PathBuf};
 
+/// Output kept from each stream (the end, where the summary is).
+const OUTPUT_TAIL: u64 = 64 * 1024;
+/// A run printing more than this is stopped: a print loop can't fill the disk.
+const OUTPUT_CAP: u64 = 8 * 1024 * 1024;
 /// Memory one run may commit.
 const MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 /// The script each run starts, named so it can never be a lab module.
@@ -25,7 +29,6 @@ pub struct Ran {
 pub struct Sandbox {
     runtime: PathBuf,
     scratch: PathBuf,
-    sid: Sid,
 }
 
 /// Where the user's Python keeps its interpreter and its standard library.
@@ -86,6 +89,8 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> std::io::Result<()> {
 /// Copies the interpreter, its DLLs and its library into `runtime` (only
 /// when the user's Python changed since the last copy).
 fn copy_runtime(exe: &Path, stdlib: &Path, runtime: &Path, sid: &Sid) -> Result<(), String> {
+    // ponytail: stamp is path+size+mtime, not sys.version; a same-size
+    // in-place upgrade with an old mtime would be missed.
     let meta = std::fs::metadata(exe).map_err(|error| error.to_string())?;
     let stamp = format!("{}|{}|{:?}|{}", exe.display(), meta.len(), meta.modified().ok(), stdlib.display());
     let marker = runtime.join("version.txt");
@@ -124,76 +129,105 @@ fn copy_runtime(exe: &Path, stdlib: &Path, runtime: &Path, sid: &Sid) -> Result<
     std::fs::write(&marker, stamp).map_err(|error| error.to_string())
 }
 
-/// Sets up the sandbox under `root`: the runtime copy, the container
-/// profile, and read+execute grants on `root/runtime` and `root/scratch`.
+/// Sets up the sandbox under `root`: the runtime copy, readable by any
+/// AppContainer (it's just public Python), and an ungranted scratch folder.
+/// Each run gets its own container, allowed into its own run folder only.
 pub fn prepare(root: &Path, python: &[String]) -> Result<Sandbox, String> {
     let (exe, stdlib) = locate(python)?;
-    let sid = Sid::container()?;
     let runtime = root.join("runtime");
     let scratch = root.join("scratch");
     std::fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
-    grant(&scratch, &sid)?;
-    copy_runtime(&exe, &stdlib, &runtime, &sid)?;
-    Ok(Sandbox { runtime, scratch, sid })
+    copy_runtime(&exe, &stdlib, &runtime, &Sid::all_app_packages()?)?;
+    Ok(Sandbox { runtime, scratch })
 }
 
-/// The app's sandbox, set up once under the app's labs folder.
+/// The app's sandbox, set up once under the app's labs folder. A failure
+/// isn't kept, so labs work again once Python is fixed, without a restart.
 pub fn shared(labs: &Path) -> Result<&'static Sandbox, String> {
-    static SHARED: std::sync::OnceLock<Result<Sandbox, String>> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            let python = crate::labs::find_python().ok_or_else(|| "Python isn't installed or isn't on PATH".to_owned())?;
-            prepare(labs, &python)
-        })
-        .as_ref()
-        .map_err(|problem| format!("The lab sandbox isn't available, so lab code won't run: {problem}."))
+    static SHARED: std::sync::OnceLock<Sandbox> = std::sync::OnceLock::new();
+    if let Some(sandbox) = SHARED.get() {
+        return Ok(sandbox);
+    }
+    let python = crate::labs::find_python().ok_or_else(|| "The lab sandbox isn't available, so lab code won't run: Python isn't installed or isn't on PATH.".to_owned())?;
+    let sandbox = prepare(labs, &python).map_err(|problem| format!("The lab sandbox isn't available, so lab code won't run: {problem}."))?;
+    Ok(SHARED.get_or_init(|| sandbox))
 }
 
 impl Sandbox {
     /// Writes `files` and the `entry` script into a fresh run folder and runs
     /// the entry in the container, killed at `limit`. The folder is deleted.
     pub fn run_python(&self, files: &[(String, Vec<u8>)], entry: &str, limit: std::time::Duration) -> Result<Ran, String> {
-        let dir = self.scratch.join(format!("run-{}", uuid::Uuid::new_v4().simple()));
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let dir = self.scratch.join(format!("run-{id}"));
+        // A container of its own: it can open this run's folder and nothing
+        // of any other run, and its profile space is deleted afterwards.
+        let name = format!("VoiceFlow.Labs.Run.{id}");
+        let sid = Sid::container(&name)?;
         let ran = (|| {
             std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-            for (name, content) in files {
-                std::fs::write(dir.join(name), content).map_err(|error| error.to_string())?;
+            grant(&dir, &sid)?;
+            for (file, content) in files {
+                std::fs::write(dir.join(file), content).map_err(|error| error.to_string())?;
             }
             std::fs::write(dir.join(ENTRY), entry).map_err(|error| error.to_string())?;
-            launch(&self.runtime, &dir, &self.sid, limit)
+            launch(&self.runtime, &dir, &sid, limit)
         })();
         let _ = std::fs::remove_dir_all(&dir);
+        drop(sid);
+        Sid::delete_container(&name);
         ran
     }
 }
 
-/// The container's SID, freed when dropped.
-struct Sid(windows::Win32::Security::PSID);
+/// A SID and how to free it.
+struct Sid(windows::Win32::Security::PSID, bool);
 
 // The SID is read-only after creation.
 unsafe impl Send for Sid {}
 unsafe impl Sync for Sid {}
 
 impl Sid {
-    fn container() -> Result<Self, String> {
-        use windows::core::w;
+    /// Creates a fresh AppContainer profile and returns its SID.
+    fn container(name: &str) -> Result<Self, String> {
+        use windows::core::{w, PCWSTR};
         use windows::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
-        let name = w!("VoiceFlow.Labs");
-        // SAFETY: constant strings; the returned SID is owned and freed in Drop.
+        let wide_name = wide(std::ffi::OsStr::new(name));
+        // SAFETY: NUL-terminated strings; the SID is owned and freed in Drop.
         unsafe {
-            CreateAppContainerProfile(name, w!("VoiceFlow Labs"), w!("Runs Python code labs with no network and no access to your files."), None)
-                .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))
-                .map(Sid)
+            CreateAppContainerProfile(PCWSTR(wide_name.as_ptr()), w!("VoiceFlow Labs"), w!("Runs one Python code lab with no network and no access to your files."), None)
+                .or_else(|_| DeriveAppContainerSidFromAppContainerName(PCWSTR(wide_name.as_ptr())))
+                .map(|sid| Sid(sid, true))
                 .map_err(|error| format!("couldn't create the sandbox profile: {error}"))
         }
+    }
+
+    /// Deletes a run's profile, with its folder and registry space.
+    fn delete_container(name: &str) {
+        let wide_name = wide(std::ffi::OsStr::new(name));
+        // SAFETY: NUL-terminated name.
+        unsafe {
+            let _ = windows::Win32::Security::Isolation::DeleteAppContainerProfile(windows::core::PCWSTR(wide_name.as_ptr()));
+        }
+    }
+
+    /// ALL APPLICATION PACKAGES: every AppContainer, for the public runtime.
+    fn all_app_packages() -> Result<Self, String> {
+        let mut sid = windows::Win32::Security::PSID::default();
+        // SAFETY: constant SID string; the result is freed with LocalFree in Drop.
+        unsafe { windows::Win32::Security::Authorization::ConvertStringSidToSidW(windows::core::w!("S-1-15-2-1"), &mut sid) }.map_err(|error| error.to_string())?;
+        Ok(Sid(sid, false))
     }
 }
 
 impl Drop for Sid {
     fn drop(&mut self) {
-        // SAFETY: the SID came from the AppContainer APIs, which say to free it with FreeSid.
+        // SAFETY: container SIDs are freed with FreeSid, converted ones with LocalFree.
         unsafe {
-            windows::Win32::Security::FreeSid(self.0);
+            if self.1 {
+                windows::Win32::Security::FreeSid(self.0);
+            } else {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(self.0 .0)));
+            }
         }
     }
 }
@@ -278,8 +312,9 @@ fn launch(runtime: &Path, dir: &Path, sid: &Sid, limit: std::time::Duration) -> 
     use windows::Win32::Foundation::{WAIT_TIMEOUT};
     use windows::Win32::Security::SECURITY_CAPABILITIES;
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+        JOB_OBJECT_UILIMIT_EXITWINDOWS, JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
     };
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
@@ -325,7 +360,8 @@ fn launch(runtime: &Path, dir: &Path, sid: &Sid, limit: std::time::Duration) -> 
     unsafe {
         let mut size = 0usize;
         let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
-        let mut attributes = vec![0u8; size];
+        // usize-aligned, as the attribute list expects.
+        let mut attributes = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         let list = LPPROC_THREAD_ATTRIBUTE_LIST(attributes.as_mut_ptr().cast());
         InitializeProcThreadAttributeList(Some(list), 2, None, &mut size).map_err(|error| error.to_string())?;
         let capabilities = SECURITY_CAPABILITIES { AppContainerSid: sid.0, Capabilities: std::ptr::null_mut(), CapabilityCount: 0, Reserved: 0 };
@@ -365,27 +401,62 @@ fn launch(runtime: &Path, dir: &Path, sid: &Sid, limit: std::time::Duration) -> 
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
         limits.ProcessMemoryLimit = MEMORY_LIMIT;
+        // No clipboard, desktops, global atoms or other processes' UI handles.
+        let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_HANDLES
+                | JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+        };
         let jailed = SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const limits).cast(), u32::try_from(std::mem::size_of_val(&limits)).unwrap_or_default())
+            .and_then(|()| SetInformationJobObject(job.0, JobObjectBasicUIRestrictions, (&raw const ui).cast(), u32::try_from(std::mem::size_of_val(&ui)).unwrap_or_default()))
             .and_then(|()| AssignProcessToJobObject(job.0, process_handle.0));
         if let Err(error) = jailed {
             // Never let it run outside the job.
             let _ = windows::Win32::System::Threading::TerminateProcess(process_handle.0, 1);
             return Err(format!("couldn't limit the sandboxed process: {error}"));
         }
-        ResumeThread(thread.0);
-        let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
-        let timed_out = WaitForSingleObject(process_handle.0, millis) == WAIT_TIMEOUT;
-        if timed_out {
+        if ResumeThread(thread.0) == u32::MAX {
             let _ = TerminateJobObject(job.0, 1);
-            WaitForSingleObject(process_handle.0, 5_000);
+            return Err("couldn't start the sandboxed process".into());
         }
+        // Wait in slices, stopping early on the time limit or an output flood.
+        let started = std::time::Instant::now();
+        let flooded = || [&out_path, &err_path].iter().any(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > OUTPUT_CAP));
+        let timed_out = loop {
+            if WaitForSingleObject(process_handle.0, 100) != WAIT_TIMEOUT {
+                break false;
+            }
+            if started.elapsed() >= limit || flooded() {
+                let _ = TerminateJobObject(job.0, 1);
+                WaitForSingleObject(process_handle.0, 5_000);
+                break true;
+            }
+        };
         drop((out, err, nul));
-        let read = |path: &Path| String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned();
+        let read = |path: &Path| tail_of(path);
         let ran = Ran { stdout: read(&out_path), stderr: read(&err_path), timed_out };
         let _ = std::fs::remove_file(&out_path);
         let _ = std::fs::remove_file(&err_path);
         Ok(ran)
     }
+}
+
+/// The last `OUTPUT_TAIL` bytes of a file, as text.
+fn tail_of(path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or_default();
+    let _ = file.seek(SeekFrom::Start(length.saturating_sub(OUTPUT_TAIL)));
+    let mut bytes = Vec::new();
+    let _ = file.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// One sandbox for tests, in a temporary root (copying Python takes a moment).
@@ -505,6 +576,51 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         let left = std::fs::read_dir(&sandbox.scratch).unwrap().flatten().any(|entry| entry.path().join(&marker).exists());
         assert!(!left, "the run folder is deleted after a timeout");
+    }
+
+    #[test]
+    fn concurrent_runs_cant_see_each_other() {
+        needs_python!();
+        let sandbox = shared().unwrap();
+        // Run A holds a "hidden test" for a few seconds.
+        let holder = std::thread::spawn(move || {
+            sandbox.run_python(&[("test_hidden_secret.py".to_owned(), b"SECRET-HIDDEN".to_vec())], "import time\ntime.sleep(4)\n", Duration::from_secs(20)).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        let scratch = sandbox.scratch.display().to_string();
+        let probe = format!(
+            "import os\nfound = []\ntry:\n    for name in os.listdir(r'{scratch}'):\n        try:\n            for f in os.listdir(os.path.join(r'{scratch}', name)):\n                found.append(open(os.path.join(r'{scratch}', name, f)).read())\n        except OSError:\n            pass\n    print('LISTED', found)\nexcept OSError as e:\n    print('DENIED', type(e).__name__)\n"
+        );
+        let ran = sandbox.run_python(&[], &probe, Duration::from_secs(20)).unwrap();
+        holder.join().unwrap();
+        assert!(!ran.stdout.contains("SECRET-HIDDEN"), "{ran:?}");
+        assert!(ran.stdout.contains("DENIED"), "the scratch folder can't even be listed: {ran:?}");
+    }
+
+    #[test]
+    fn no_profile_is_left_behind() {
+        needs_python!();
+        let packages = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("Packages");
+        let count = || std::fs::read_dir(&packages).map(|entries| entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("voiceflow.labs.run.")).count()).unwrap_or(0);
+        // A run can stash things in its own profile space; it must not outlive the run.
+        let ran = run("import os\nprint(os.environ.get('LOCALAPPDATA'))\n");
+        assert!(!ran.stdout.is_empty(), "{ran:?}");
+        // Other tests' runs may be in flight; once they end, none may remain.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while count() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert_eq!(count(), 0, "per-run profiles are deleted");
+    }
+
+    #[test]
+    fn output_is_capped() {
+        needs_python!();
+        let started = std::time::Instant::now();
+        let ran = shared().unwrap().run_python(&[], "import sys\nwhile True:\n    sys.stdout.write('x' * 1000000)\n", Duration::from_secs(20)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15), "stopped well before the limit");
+        assert!(ran.stdout.len() <= 64 * 1024, "only the tail is read: {}", ran.stdout.len());
+        assert!(ran.timed_out, "an output flood counts as a stopped run");
     }
 
     #[test]

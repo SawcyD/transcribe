@@ -101,7 +101,7 @@ export interface LearningQuiz {
   created: string;
 }
 /** A run of a lab's tests: a check (visible only) or a grade (visible and hidden). */
-export interface LabRun { at: string; graded: boolean; passed: number; total: number; timedOut: boolean; output: string }
+export interface LabRun { at: string; graded: boolean; passed: number; total: number; timedOut: boolean; output: string; failing?: string[] }
 export interface Lab { id: string; title: string; story: string; task: string; folder: string; files: string[]; created: string; runs: LabRun[] }
 export interface LearningStep {
   title: string;

@@ -208,3 +208,30 @@ So:
 
 The exact Win32 call sequence and error wording, where the container and Job
 handles live, and how the unsandboxed discovery is cached.
+
+## Changed after the security review
+
+- **One container per run.** A shared container could list the scratch
+  folder and read a concurrent run's files, such as hidden tests and a
+  solution being verified. Each run now creates its own AppContainer profile
+  (`VoiceFlow.Labs.Run.<id>`), gets read and execute on its own run folder
+  only, and deletes the profile afterwards, along with its writable profile
+  folder and registry space.
+  - The scratch root has no grant; the run folder is reachable through the
+    bypass-traverse privilege.
+  - The runtime copy is granted to ALL APPLICATION PACKAGES. It's public
+    Python, nothing private.
+- **Output capped.** A run printing more than 8 MB is stopped, and only the
+  last 64 KB of each stream is read.
+- **Job UI limits.** No clipboard, desktop, global atom or UI-handle access.
+- **Failures not cached.** A failed sandbox setup isn't kept, so labs recover
+  once Python is fixed, without a restart.
+- **Counts from the runner's result line.** Counts come from a
+  `FLOW-RESULT {json}` line the runner writes from unittest's result object,
+  after which it exits immediately with `os._exit`, so no exit-time hook can
+  print a fake one. Grades store only counts and failing test names, never
+  printed output.
+- **Known limit.** Learner code runs in the same Python process as the tests,
+  so a determined learner can still tamper with *their own* score (for
+  example by monkeypatching unittest). Nothing outside the run is reachable
+  through that, and in a single-user local app it only cheats themselves.

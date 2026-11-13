@@ -166,7 +166,7 @@ describe("code labs", () => {
         created: "t2",
         runs: [
           { at: "t3", graded: false, passed: 1, total: 2, timedOut: false, output: "test_case ... FAIL" },
-          { at: "t4", graded: true, passed: 9, total: 11, timedOut: false, output: "test_empty (test_hidden.Hidden.test_empty) ... FAIL" },
+          { at: "t4", graded: true, passed: 9, total: 11, timedOut: false, output: "", failing: ["test_empty (hidden)"] },
         ],
       },
     ];
@@ -180,6 +180,7 @@ describe("code labs", () => {
     expect(lab).toHaveTextContent("Fix the customer search");
     expect(lab).toHaveTextContent("Acme's support tool can't find customers by name.");
     expect(lab).toHaveTextContent("Graded 9/11 (82%)");
+    expect(lab).toHaveTextContent("failing: test_empty (hidden)");
     expect(lab).toHaveTextContent("02-fix-the-customer-search");
     fireEvent.click(within(lab).getByRole("button", { name: "Open in VS Code" }));
     expect(spy.openLab).toHaveBeenCalledWith("t1", 2);

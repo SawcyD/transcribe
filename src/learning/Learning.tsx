@@ -160,7 +160,7 @@ function QuizPanel({ topic, step, quiz, actions }: { topic: string; step: number
 
 function LabCard({ topic, step, lab, actions }: { topic: string; step: number; lab: NonNullable<LearningStep["labs"]>[number]; actions: LearningActions }) {
   const last = lab.runs[lab.runs.length - 1];
-  const failing = last ? last.output.split("\n").filter((line) => / \.\.\. (FAIL|ERROR)$/.test(line)).map((line) => line.split(" ")[0]) : [];
+  const failing = last?.failing ?? [];
   return (
     <section className="learning__card" aria-label="Lab">
       <h2>Lab · step {step}</h2>
