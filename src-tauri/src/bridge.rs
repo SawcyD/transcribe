@@ -126,9 +126,11 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 async fn handle(mut stream: tokio::net::TcpStream, token: Arc<String>, port: u16, backend: Arc<dyn Backend>) {
-    let request = match read_request(&mut stream).await {
-        Ok(request) => request,
-        Err(status) => return reply(&mut stream, status, &error("bad request")).await,
+    // One deadline for the whole request, so a trickling client can't hold a task.
+    let request = match tokio::time::timeout(Duration::from_secs(10), read_request(&mut stream)).await {
+        Ok(Ok(request)) => request,
+        Ok(Err(status)) => return reply(&mut stream, status, &error("bad request")).await,
+        Err(_) => return reply(&mut stream, 408, &error("too slow")).await,
     };
     // Browsers always send Origin on cross-site requests; the extension never does.
     if request.headers.contains_key("origin") {
@@ -212,6 +214,22 @@ pub fn new_token() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
+/// Writes the token file readable by this user only (on Windows the app data
+/// folder already is per-user).
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        file.write_all(text.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, text)
+    }
+}
+
 /// Flow as the API's backend.
 struct App(tauri::AppHandle);
 
@@ -244,7 +262,7 @@ pub fn start(app: &tauri::AppHandle) {
             let token = new_token();
             let labs = crate::labs::data_dir(&app)?;
             std::fs::create_dir_all(&labs).map_err(|error| error.to_string())?;
-            std::fs::write(labs.join("bridge.json"), serde_json::json!({ "port": port, "token": token }).to_string()).map_err(|error| error.to_string())?;
+            write_private(&labs.join("bridge.json"), &serde_json::json!({ "port": port, "token": token }).to_string()).map_err(|error| error.to_string())?;
             Ok::<_, String>((listener, token))
         };
         match started.await {

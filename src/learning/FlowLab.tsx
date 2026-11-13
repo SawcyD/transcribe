@@ -31,7 +31,10 @@ export function FlowLab({ id, topic, step, actions = nativeActions }: { id: stri
   const [busy, setBusy] = useState<LabAction | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
-  const load = useCallback(() => void actions.view(id).then(setLab).catch((cause: unknown) => setProblem(String(cause instanceof Error ? cause.message : cause))), [actions, id]);
+  const load = useCallback(() => void actions.view(id).then((view) => {
+    setLab(view);
+    setProblem(null);
+  }).catch((cause: unknown) => setProblem(String(cause instanceof Error ? cause.message : cause))), [actions, id]);
   useEffect(() => {
     load();
     const subscription = events.learningChanged(load);

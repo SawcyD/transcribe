@@ -89,7 +89,9 @@ export function frameSkeletons(frame: Frame): Skeleton[] {
   return shapes;
 }
 
-function resultText({ step, target }: Frame): string | null {
+function resultText({ step, target, nums }: Frame): string | null {
   if (step?.result === undefined) return null;
-  return step.result >= 0 ? `${step.value} = ${target} · Found at index ${step.result}` : `${target} isn't in the list · return -1`;
+  if (step.result < 0) return `${target} isn't in the list · return -1`;
+  const found = nums[step.result];
+  return found === undefined ? `returned ${step.result}, which isn't an index of this list` : `${found} = ${target} · Found at index ${step.result}`;
 }

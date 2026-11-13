@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import * as vscode from "vscode";
 import { render, type Lab, type State } from "./view";
 
@@ -66,7 +66,8 @@ class FlowLabPanel {
 
   /** Hint, Check step or Submit lab: saves the lab's open files first. */
   async act(action: "hint" | "check" | "submit"): Promise<void> {
-    if (this.state.kind !== "lab") return;
+    // One action at a time: a double-click mustn't use up two hints.
+    if (this.state.kind !== "lab" || this.state.busy) return;
     const busy = { hint: "Thinking…", check: "Checking your step…", submit: "Grading your lab…" }[action];
     this.set({ ...this.state, busy, problem: undefined });
     try {
@@ -112,7 +113,9 @@ class FlowLabPanel {
 }
 
 async function saveLabFiles(folder: string): Promise<void> {
-  const inLab = vscode.workspace.textDocuments.filter((document) => document.isDirty && document.uri.fsPath.toLowerCase().startsWith(folder.toLowerCase()));
+  // The folder plus a separator, so a sibling "…-binary-search-2" lab doesn't match.
+  const prefix = (folder.endsWith(sep) ? folder : folder + sep).toLowerCase();
+  const inLab = vscode.workspace.textDocuments.filter((document) => document.isDirty && document.uri.fsPath.toLowerCase().startsWith(prefix));
   await Promise.all(inLab.map((document) => document.save()));
 }
 

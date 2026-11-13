@@ -19,6 +19,11 @@ describe("frameSkeletons", () => {
     for (const label of ["low", "mid", "high", "index = 4", "value = 16", "index = 5", "value = 23", "index = 6", "value = 38", "23 = 23 · Found at index 5"]) expect(text).toContain(label);
   });
 
+  it("a replay's banner names the value at the index the learner's code returned", () => {
+    const step = { low: 4, high: 6, mid: 4, value: 16, compare: "<" as const, note: "", discarded: [], result: 5 };
+    expect(JSON.stringify(frameSkeletons(frame({ mode: "replay", step })))).toContain("23 = 23 · Found at index 5");
+  });
+
   it("says when the target isn't there, and shows replay errors on the board", () => {
     const missing = workedSteps(NUMS, 40);
     expect(JSON.stringify(frameSkeletons(frame({ target: 40, step: missing[missing.length - 1] })))).toContain("40 isn't in the list · return -1");

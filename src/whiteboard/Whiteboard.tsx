@@ -199,7 +199,11 @@ export function Whiteboard() {
   useEffect(() => {
     const subscription = events.binarySearchShow((options) => {
       framed.current = false;
-      setViz({ ...options, key: Date.now() });
+      // Flow's arguments come from a model: keep only well-formed ones.
+      const nums = Array.isArray(options.nums) && options.nums.every((value) => Number.isInteger(value)) ? options.nums : undefined;
+      const target = Number.isInteger(options.target) ? options.target : undefined;
+      const mode = options.mode === "replay" ? "replay" : "worked";
+      setViz({ mode, nums, target, key: Date.now() });
     });
     return () => void subscription.then((unlisten) => unlisten());
   }, []);

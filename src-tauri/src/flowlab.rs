@@ -81,6 +81,13 @@ pub fn check_feedback(content: &Content, run: &LabRun, progress: &[bool]) -> Str
         let why = run.output.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("it stopped before any test ran");
         return format!("Your code didn't run: {why}");
     }
+    // A failure that isn't one of the lab's tests is unittest saying the
+    // test module couldn't load: a syntax or import error in search.py.
+    let known = |name: &String| content.steps.iter().any(|step| step.tests.contains(name));
+    if let Some(broken) = run.tests.iter().find(|test| !test.passed && !known(&test.name)) {
+        let why = if broken.message.is_empty() { "the tests couldn't load search.py" } else { broken.message.as_str() };
+        return format!("Your code didn't run: {why}");
+    }
     let Some(step) = current(progress) else {
         return format!("All {} steps pass. Submit the lab when you're ready.", progress.len());
     };
@@ -236,8 +243,7 @@ pub async fn start(app: &tauri::AppHandle) -> Result<LabView, String> {
     use tauri::Manager;
     let _guard = ACTIONS.lock().await;
     let learning = crate::learning::read(app).map_err(|error| error.to_string())?;
-    let existing = learning.topics.iter().flat_map(|topic| &topic.steps).flat_map(|step| &step.labs).filter(|lab| lab.builtin == BUILTIN && std::path::Path::new(&lab.folder).join("search.py").is_file()).max_by(|a, b| a.created.cmp(&b.created)).cloned();
-    let lab = match existing {
+    let lab = match open_builtin(&learning) {
         Some(lab) => lab,
         None => {
             let labs = crate::labs::data_dir(app)?;
@@ -349,9 +355,7 @@ pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<Lab
                 let submitted = submission(content, &run, &now);
                 lab.progress = progress(content, &run.tests);
                 lab.feedback = format!("Score {}% ({}/{} tests). Strength: {} Next: {}", submitted.score, submitted.passed, submitted.total, submitted.strength, submitted.improvement);
-                // Hidden tests ran in this run: keep only counts and visible results.
-                run.output.clear();
-                run.failing.retain(|name| !name.ends_with("(hidden)"));
+                strip_graded(&mut run);
                 lab.runs.push(run);
                 lab.submission = Some(submitted);
             }
@@ -479,9 +483,27 @@ pub fn trace(sandbox: &crate::sandbox::Sandbox, search_py: &str, nums: &[i64], t
     }
 }
 
-/// The newest built-in lab, if one was started.
+/// The open built-in lab: the newest one whose folder is still there. Start,
+/// voice, the window and replay all use this, so they agree.
 pub fn open_builtin(learning: &crate::learning::Learning) -> Option<Lab> {
-    learning.topics.iter().flat_map(|topic| &topic.steps).flat_map(|step| &step.labs).filter(|lab| lab.builtin == BUILTIN).max_by(|a, b| a.created.cmp(&b.created)).cloned()
+    learning
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.steps)
+        .flat_map(|step| &step.labs)
+        .filter(|lab| lab.builtin == BUILTIN && std::path::Path::new(&lab.folder).join("search.py").is_file())
+        .max_by(|a, b| a.created.cmp(&b.created))
+        .cloned()
+}
+
+/// A graded run keeps counts and test names only: during Submit the hidden
+/// tests sit beside search.py, so a message could carry their text out.
+pub fn strip_graded(run: &mut LabRun) {
+    run.output.clear();
+    run.failing.retain(|name| !name.ends_with("(hidden)"));
+    for test in &mut run.tests {
+        test.message.clear();
+    }
 }
 
 /// What Flow knows about the binary search lab, for its prompt.
@@ -620,6 +642,45 @@ mod tests {
         assert!(check_feedback(content, &looping, &[false; 4]).contains("loop"));
         let broken = LabRun { output: "  File \"search.py\", line 3\nSyntaxError: invalid syntax".into(), ..LabRun::default() };
         assert!(check_feedback(content, &broken, &[false; 4]).contains("SyntaxError: invalid syntax"));
+    }
+
+    #[test]
+    fn check_says_when_the_code_didnt_even_import() {
+        // A syntax error shows up as unittest's _FailedTest named after the test module.
+        let content = content();
+        let broken = LabRun {
+            total: 1,
+            tests: vec![TestResult { name: "test_visible".into(), passed: false, message: "SyntaxError: invalid syntax (search.py, line 3)".into() }],
+            ..LabRun::default()
+        };
+        let feedback = check_feedback(content, &broken, &progress(content, &broken.tests));
+        assert!(feedback.starts_with("Your code didn't run") && feedback.contains("SyntaxError"), "{feedback}");
+    }
+
+    #[test]
+    fn one_lab_is_the_open_one_everywhere() {
+        let folder = std::env::temp_dir().join(format!("voiceflow-open-lab-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("search.py"), "").unwrap();
+        let lab = |id: &str, created: &str, folder: &std::path::Path| Lab { id: id.into(), created: created.into(), builtin: BUILTIN.into(), folder: folder.display().to_string(), ..Lab::default() };
+        let learning = crate::learning::Learning {
+            topics: vec![crate::learning::Topic {
+                steps: vec![crate::learning::Step { labs: vec![lab("kept", "t1", &folder), lab("deleted", "t2", &folder.join("gone"))], ..Default::default() }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(open_builtin(&learning).map(|lab| lab.id), Some("kept".into()), "a lab whose folder is gone isn't the open one");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn graded_runs_keep_no_messages() {
+        // During Submit the hidden tests sit beside search.py, so learner code
+        // could smuggle their text out through a failure message.
+        let mut graded = run(&[("test_found_last", false)]);
+        strip_graded(&mut graded);
+        assert!(graded.tests.iter().all(|test| test.message.is_empty()) && graded.output.is_empty());
     }
 
     #[test]

@@ -628,9 +628,10 @@ pub fn open_in_editor(folder: &Path) -> String {
         code.args(["/C", "code"]);
     }
     // A built-in lab (it has a .flowlab marker) opens with the Flow Lab
-    // extension when this dev build has it beside the app's source.
+    // extension from the source tree, in debug builds only: a release build
+    // must not trust a path from the machine it was built on.
     let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("vscode-extension");
-    if folder.join(".flowlab").is_file() && extension.join("package.json").is_file() {
+    if cfg!(debug_assertions) && folder.join(".flowlab").is_file() && extension.join("package.json").is_file() {
         code.arg(format!("--extensionDevelopmentPath={}", extension.display()));
     }
     code.arg(folder).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
