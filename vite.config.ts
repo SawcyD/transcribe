@@ -20,5 +20,7 @@ export default defineConfig({
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
     css: true,
+    // The VS Code extension has its own tests (node --test, in its folder).
+    exclude: ["**/node_modules/**", "vscode-extension/**"],
   },
 });
