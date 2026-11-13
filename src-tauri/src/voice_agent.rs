@@ -984,6 +984,8 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     prompt.push_str(crate::lessons::PROMPT);
     prompt.push(' ');
     prompt.push_str(crate::labs::PROMPT);
+    prompt.push(' ');
+    prompt.push_str(crate::flowlab::PROMPT);
     for section in [profile, memory].into_iter().flatten() {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -1173,6 +1175,7 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     tools.extend(crate::learning::tools(can_search));
     tools.extend(crate::lessons::tools());
     tools.extend(crate::labs::tools());
+    tools.extend(crate::flowlab::tools());
     settings["agent"]["think"]["functions"] = tools.into();
     settings
 }
@@ -1321,7 +1324,8 @@ mod tests {
         assert_eq!(settings["agent"]["think"]["functions"][1]["parameters"]["required"][0], "name");
         // With screen and actions off, only the whiteboard tools are offered.
         let functions = &agent_settings(&setup("flux-kit-en"))["agent"]["think"]["functions"];
-        assert_eq!(functions.as_array().map(Vec::len), Some(33));
+        assert_eq!(functions.as_array().map(Vec::len), Some(38));
+        assert!(prompt.contains("check_lab_step") && functions.to_string().contains("\"name\":\"show_binary_search\""));
         assert!(prompt.contains("create_lab"));
         assert!(prompt.contains("show_quiz"));
         assert!(prompt.contains("You run learning mode"));

@@ -21,6 +21,7 @@ mod lessons;
 mod labs;
 mod sandbox;
 mod flowlab;
+mod bridge;
 mod notes;
 mod resume;
 mod personality;
@@ -100,6 +101,7 @@ pub fn run() {
             app.manage(AppState::new(database, settings));
             wake_word::spawn(app.handle().clone());
             reminders::spawn(app.handle().clone());
+            bridge::start(app.handle());
             tauri::async_runtime::spawn(dictation::warm_up_transcription(app.handle().clone()));
             setup_tray(app)?;
             watch_tray_state(app);
@@ -352,6 +354,9 @@ pub fn run() {
             commands::learning_explain,
             commands::learning_image,
             commands::learning_open_lab,
+            commands::flowlab_start,
+            commands::flowlab_view,
+            commands::flowlab_act,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

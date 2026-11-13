@@ -552,6 +552,31 @@ pub fn learning_open_lab(app: AppHandle, topic: String, step: usize) -> Result<(
     Ok(())
 }
 
+/// Starts (or resumes) the built-in binary search lab.
+#[tauri::command]
+pub async fn flowlab_start(app: AppHandle) -> Result<crate::flowlab::LabView, AppError> {
+    crate::flowlab::start(&app).await.map_err(AppError::Configuration)
+}
+
+/// The binary search lab as the lab view shows it.
+#[tauri::command]
+pub fn flowlab_view(app: AppHandle, id: String) -> Result<crate::flowlab::LabView, AppError> {
+    let learning = crate::learning::read(&app)?;
+    crate::flowlab::find_lab(&learning, &id).filter(|lab| lab.builtin == crate::flowlab::BUILTIN).map(|lab| crate::flowlab::view(&lab)).ok_or_else(|| AppError::Configuration("that lab isn't open".into()))
+}
+
+/// Check step, Hint or Submit lab from the Learning window.
+#[tauri::command]
+pub async fn flowlab_act(app: AppHandle, id: String, action: String) -> Result<crate::flowlab::LabView, AppError> {
+    let action = match action.as_str() {
+        "check" => crate::flowlab::Action::Check,
+        "hint" => crate::flowlab::Action::Hint,
+        "submit" => crate::flowlab::Action::Submit,
+        _ => return Err(AppError::Configuration("unknown lab action".into())),
+    };
+    crate::flowlab::act(&app, &id, action).await.map_err(AppError::Configuration)
+}
+
 /// A lesson picture as a data URL (the window may only show data: images).
 /// Only pictures a lesson shows are fetched; recent ones are kept in memory.
 #[tauri::command]

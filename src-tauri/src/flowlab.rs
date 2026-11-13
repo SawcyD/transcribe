@@ -363,6 +363,83 @@ pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<Lab
     Ok(view(&updated))
 }
 
+/// The newest built-in lab, if one was started.
+pub fn open_builtin(learning: &crate::learning::Learning) -> Option<Lab> {
+    learning.topics.iter().flat_map(|topic| &topic.steps).flat_map(|step| &step.labs).filter(|lab| lab.builtin == BUILTIN).max_by(|a, b| a.created.cmp(&b.created)).cloned()
+}
+
+/// What Flow knows about the binary search lab, for its prompt.
+pub const PROMPT: &str = "There's a built-in binary search lab with a Flow Lab panel in VS Code and a visualizer on the whiteboard. When the user wants to practise binary search or start the binary search lab, call start_binary_search_lab. While they work: \"give me a hint\" calls lab_hint; \"check this step\", \"check my code\" or \"what's wrong\" calls check_lab_step; \"I'm done with my lab\" or \"submit\" calls submit_lab. Say the result in a sentence or two and never give the solution code. To show how binary search works, or to replay their own code, call show_binary_search.";
+
+/// The binary search lab's tools for the agent's function list.
+pub fn tools() -> Vec<serde_json::Value> {
+    let empty = serde_json::json!({ "type": "object", "properties": {} });
+    vec![
+        serde_json::json!({ "name": "start_binary_search_lab", "description": "Open the built-in binary search lab (resuming it if started) in VS Code and the learning window.", "parameters": empty }),
+        serde_json::json!({ "name": "lab_hint", "description": "Get the next hint for the current step of the binary search lab.", "parameters": empty }),
+        serde_json::json!({ "name": "check_lab_step", "description": "Run the binary search lab's visible tests on the user's code and get the tutor feedback for the current step.", "parameters": empty }),
+        serde_json::json!({ "name": "submit_lab", "description": "Submit the binary search lab: all tests, a score, one strength and one next improvement.", "parameters": empty }),
+        serde_json::json!({
+            "name": "show_binary_search",
+            "description": "Open the binary search visualizer on the whiteboard, as a worked example or replaying the user's own code.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["worked", "replay"], "description": "worked (default) or replay of the user's code" },
+                    "nums": { "type": "array", "items": { "type": "integer" }, "description": "A sorted list, default [2, 5, 8, 12, 16, 23, 38]" },
+                    "target": { "type": "integer", "description": "Default 23" }
+                }
+            }
+        }),
+    ]
+}
+
+/// A lab view as a short spoken summary.
+fn spoken(view: &LabView, action: Action) -> String {
+    let done = view.steps.iter().filter(|step| step.done).count();
+    match action {
+        Action::Hint => format!("Hint: {}", view.feedback),
+        Action::Check => {
+            let counts = view.last_check.as_ref().map(|check| format!("{}/{} visible tests pass, ", check.passed, check.total)).unwrap_or_default();
+            format!("{counts}{done} of {} steps done.\n{}", view.steps.len(), crate::resume::as_reference("the lab's check feedback, which quotes the user's test output", &view.feedback))
+        }
+        Action::Submit => crate::resume::as_reference("the lab's submission result", &view.feedback),
+    }
+}
+
+/// Runs a binary search lab tool, or None when the name isn't one of them.
+pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Value) -> Option<String> {
+    use tauri::{Emitter, Manager};
+    let action = match name {
+        "start_binary_search_lab" => {
+            return Some(match start(app).await {
+                Ok(view) => format!("The binary search lab is open in VS Code at {}. Task: {} It has {} steps; start with: {}.", view.folder, view.task, view.steps.len(), view.steps.first().map(|step| step.title.as_str()).unwrap_or_default()),
+                Err(problem) => problem,
+            })
+        }
+        "show_binary_search" => {
+            let _ = app.emit_to("whiteboard", "binary-search-show", arguments.clone());
+            if let Some(window) = app.get_webview_window("whiteboard") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            return Some("The binary search visualizer is open on the whiteboard. Walk through low, mid and high as it steps.".into());
+        }
+        "lab_hint" => Action::Hint,
+        "check_lab_step" => Action::Check,
+        "submit_lab" => Action::Submit,
+        _ => return None,
+    };
+    let lab = crate::learning::read(app).ok().and_then(|learning| open_builtin(&learning));
+    Some(match lab {
+        None => "The binary search lab hasn't been started. Call start_binary_search_lab.".into(),
+        Some(lab) => match act(app, &lab.id, action).await {
+            Ok(view) => spoken(&view, action),
+            Err(problem) => problem,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

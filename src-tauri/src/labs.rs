@@ -718,6 +718,11 @@ async fn test_run(app: &tauri::AppHandle, graded: bool) -> String {
     let Some((topic, step, lab)) = crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) else {
         return "There's no lab yet. Build one with create_lab.".into();
     };
+    // The built-in lab checks and grades its own way (steps, feedback, hints).
+    if lab.builtin == crate::flowlab::BUILTIN {
+        let tool = if graded { "submit_lab" } else { "check_lab_step" };
+        return crate::flowlab::run(app, tool, &serde_json::Value::Null).await.unwrap_or_default();
+    }
     let Ok(labs) = data_dir(app) else {
         return "Couldn't find the lab's private files.".into();
     };
@@ -770,7 +775,7 @@ pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Val
             Some((_, _, lab)) => open_in_editor(Path::new(&lab.folder)),
             None => "There's no lab yet. Build one with create_lab.".into(),
         },
-        _ => return None,
+        _ => return crate::flowlab::run(app, name, arguments).await,
     })
 }
 

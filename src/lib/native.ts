@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   AudioLevelPayload,
@@ -102,7 +102,22 @@ export interface LearningQuiz {
 }
 /** A run of a lab's tests: a check (visible only) or a grade (visible and hidden). */
 export interface LabRun { at: string; graded: boolean; passed: number; total: number; timedOut: boolean; output: string; failing?: string[] }
-export interface Lab { id: string; title: string; story: string; task: string; folder: string; files: string[]; created: string; runs: LabRun[] }
+export interface Lab { id: string; title: string; story: string; task: string; folder: string; files: string[]; created: string; runs: LabRun[]; builtin?: string }
+
+/** The built-in binary search lab as the lab view and VS Code show it (see flowlab.rs). */
+export interface FlowLabView {
+  id: string;
+  title: string;
+  task: string;
+  folder: string;
+  files: string[];
+  steps: { title: string; done: boolean }[];
+  /** The current step, from 1; null when every step passes. */
+  current: number | null;
+  feedback: string;
+  lastCheck: { at: string; passed: number; total: number; timedOut: boolean; tests: { name: string; passed: boolean; message: string }[] } | null;
+  submission: { at: string; score: number; passed: number; total: number; strength: string; improvement: string } | null;
+}
 export interface LearningStep {
   title: string;
   summary: string;
@@ -289,6 +304,14 @@ export const native = {
   learningExplain: (topic: string, step: number, answer: string) => call<boolean>("learning_explain", { topic, step, answer }),
   learningImage: (url: string) => call<string>("learning_image", { url }),
   learningOpenLab: (topic: string, step: number) => call<void>("learning_open_lab", { topic, step }),
+  flowlabStart: () => call<FlowLabView>("flowlab_start"),
+  flowlabView: (id: string) => call<FlowLabView>("flowlab_view", { id }),
+  flowlabAct: (id: string, action: "check" | "hint" | "submit") => call<FlowLabView>("flowlab_act", { id, action }),
+  /** Opens the whiteboard on the binary search visualizer. */
+  showBinarySearch: async (options: { mode?: "worked" | "replay"; nums?: number[]; target?: number } = {}) => {
+    await call<void>("show_whiteboard");
+    if (isTauri()) await emitTo("whiteboard", "binary-search-show", options);
+  },
   listWhiteboards: () => call<string[]>("list_whiteboards", undefined, []),
   loadWhiteboard: (name: string) => call<string | null>("load_whiteboard", { name }, null),
   saveWhiteboard: (name: string, content: string) => call<void>("save_whiteboard", { name, content }),

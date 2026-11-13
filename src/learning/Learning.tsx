@@ -1,6 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, ExternalLink, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { FlowLab } from "./FlowLab";
 import { events, isTauri, native, type LabRun, type LearningAttempt, type LearningQuiz, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
 
 /** Same rubric and pass mark as learning.rs. */
@@ -236,6 +237,9 @@ export function LearningView({ store, actions = nativeActions }: { store: Learni
       </header>
       <div className="learning__body">
         {store.topics.length === 0 && <p className="jobs__empty">Say “Hey Flow, activate learning mode” and name something to learn, like help desk or data structures.</p>}
+        <button type="button" className="flowlab__button flowlab__start" onClick={() => void native.flowlabStart().catch(() => undefined)}>
+          Start the binary search lab
+        </button>
         {store.topics.length > 0 && !topic && <p className="jobs__empty">Pick a topic, or ask Flow to open one.</p>}
         {topic && (
           <>
@@ -295,7 +299,13 @@ export function LearningView({ store, actions = nativeActions }: { store: Learni
               </section>
             )}
             {focus?.quiz && <QuizPanel key={`${topic.id}-${topic.focus}-${focus.quiz.created}`} topic={topic.id} step={topic.focus ?? 0} quiz={focus.quiz} actions={actions} />}
-            {focus?.labs?.length ? <LabCard topic={topic.id} step={topic.focus ?? 0} lab={focus.labs[focus.labs.length - 1]} actions={actions} /> : null}
+            {focus?.labs?.length ? (
+              focus.labs[focus.labs.length - 1].builtin === "binary-search" ? (
+                <FlowLab id={focus.labs[focus.labs.length - 1].id} topic={topic.id} step={topic.focus ?? 0} />
+              ) : (
+                <LabCard topic={topic.id} step={topic.focus ?? 0} lab={focus.labs[focus.labs.length - 1]} actions={actions} />
+              )
+            ) : null}
             {topic.scenario && (
               <section className="learning__card" aria-label="Scenario">
                 <h2>Scenario · step {topic.scenario.step}</h2>
