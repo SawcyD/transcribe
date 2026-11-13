@@ -1,0 +1,25 @@
+{
+  "name": "flow-lab",
+  "displayName": "Flow Lab",
+  "description": "Guided, step-by-step coding practice with Flow (VoiceFlow).",
+  "version": "0.1.0",
+  "publisher": "voiceflow-dev",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Education"],
+  "main": "./out/extension.js",
+  "activationEvents": ["workspaceContains:.flowlab"],
+  "contributes": {
+    "commands": [{ "command": "flowLab.open", "title": "Flow Lab: Open" }]
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test \"out/test/*.test.js\""
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.2",
+    "@types/vscode": "^1.90.0",
+    "typescript": "~6.0.2"
+  }
+}
