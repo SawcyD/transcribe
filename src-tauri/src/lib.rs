@@ -19,6 +19,7 @@ mod jobs;
 mod learning;
 mod lessons;
 mod labs;
+mod sandbox;
 mod notes;
 mod resume;
 mod personality;

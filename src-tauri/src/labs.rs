@@ -392,12 +392,11 @@ pub fn ast_check(python: &[String], lab: &NewLab) -> Result<(), String> {
     }
 }
 
-/// Runs every `test_*.py` in a folder with unittest, time-limited.
-pub fn run_unittest(python: &[String], dir: &Path, limit: std::time::Duration) -> LabRun {
-    let mut tests = command(python);
-    tests.args(["-s", "-B", "-c", GUARDED_UNITTEST]);
-    match run_limited(tests, None, dir, limit) {
-        Ok(Ran { stdout, stderr, timed_out, .. }) => {
+/// Runs every `test_*.py` among `files` with unittest, in the sandbox
+/// (with the audit-hook guard inside it too), time-limited.
+pub fn run_unittest(sandbox: &crate::sandbox::Sandbox, files: &[(String, Vec<u8>)], limit: std::time::Duration) -> LabRun {
+    match sandbox.run_python(files, GUARDED_UNITTEST, limit) {
+        Ok(crate::sandbox::Ran { stdout, stderr, timed_out, .. }) => {
             // unittest reports on stderr; anything the code printed is on stdout.
             let (passed, total) = if timed_out { (0, 0) } else { parse_unittest(&stderr) };
             let output = format!("{stdout}{stderr}");
@@ -406,6 +405,10 @@ pub fn run_unittest(python: &[String], dir: &Path, limit: std::time::Duration) -
         }
         Err(problem) => LabRun { output: problem, ..LabRun::default() },
     }
+}
+
+fn owned<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(String, Vec<u8>)> {
+    files.into_iter().map(|(name, content)| (name.to_owned(), content.as_bytes().to_vec())).collect()
 }
 
 fn write_files<'a>(dir: &Path, files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
@@ -418,23 +421,17 @@ fn write_files<'a>(dir: &Path, files: impl IntoIterator<Item = (&'a str, &'a str
 
 /// The two checks before a lab reaches the user: the reference solution
 /// passes every test (at least 3), and the starter fails at least one.
-pub fn verify(python: &[String], scratch: &Path, lab: &NewLab) -> Result<(), String> {
+pub fn verify(sandbox: &crate::sandbox::Sandbox, lab: &NewLab) -> Result<(), String> {
     let limit = std::time::Duration::from_secs(20);
     let tests = [("test_visible.py", lab.visible_tests.as_str()), ("test_hidden.py", lab.hidden_tests.as_str())];
-    let solved = scratch.join(format!("check-solution-{}", uuid::Uuid::new_v4()));
-    write_files(&solved, lab.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests))?;
-    let run = run_unittest(python, &solved, limit);
-    let _ = std::fs::remove_dir_all(&solved);
+    let run = run_unittest(sandbox, &owned(lab.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests)), limit);
     if run.total < 3 {
         return Err(format!("The lab needs at least 3 tests that run; got {}. Output:\n{}", run.total, run.output));
     }
     if run.passed != run.total {
         return Err(format!("Your reference solution fails {} of {} tests, so a test or the solution is wrong. Fix it before handing the lab out. Output:\n{}", run.total - run.passed, run.total, run.output));
     }
-    let starter = scratch.join(format!("check-starter-{}", uuid::Uuid::new_v4()));
-    write_files(&starter, lab.files.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests))?;
-    let run = run_unittest(python, &starter, limit);
-    let _ = std::fs::remove_dir_all(&starter);
+    let run = run_unittest(sandbox, &owned(lab.files.iter().map(|file| (file.name.as_str(), file.content.as_str())).chain(tests)), limit);
     if run.total > 0 && run.passed == run.total {
         return Err("The starter code already passes every test, so there's nothing to do. Leave the task unsolved in the starter.".into());
     }
@@ -460,29 +457,23 @@ pub fn write_lab(folder: &Path, private: &Path, lab: &NewLab) -> Result<(), Stri
     write_files(&private.join("solution"), lab.solution.iter().map(|file| (file.name.as_str(), file.content.as_str())))
 }
 
-/// Runs the user's current code against the private tests in a scratch
-/// copy: visible only for a check, visible and hidden for a grade. A missing
-/// file just makes its tests fail.
-pub fn lab_run(python: &[String], folder: &Path, private: &Path, files: &[String], scratch: &Path, graded: bool, limit: std::time::Duration) -> LabRun {
-    let dir = scratch.join(format!("run-{}", uuid::Uuid::new_v4()));
-    let copy = || -> Result<(), String> {
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        for name in files {
-            if let Ok(content) = std::fs::read(folder.join(name)) {
-                std::fs::write(dir.join(name), content).map_err(|error| error.to_string())?;
-            }
-        }
+/// Runs the user's current code against the private tests in the sandbox:
+/// visible only for a check, visible and hidden for a grade. A missing file
+/// just makes its tests fail.
+pub fn lab_run(sandbox: &crate::sandbox::Sandbox, folder: &Path, private: &Path, files: &[String], graded: bool, limit: std::time::Duration) -> LabRun {
+    let gather = || -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut gathered: Vec<(String, Vec<u8>)> = files.iter().filter_map(|name| std::fs::read(folder.join(name)).ok().map(|content| (name.clone(), content))).collect();
         let tests: &[&str] = if graded { &["test_visible.py", "test_hidden.py"] } else { &["test_visible.py"] };
         for name in tests {
-            std::fs::copy(private.join(name), dir.join(name)).map_err(|error| format!("the lab's private tests are missing ({error})"))?;
+            let content = std::fs::read(private.join(name)).map_err(|error| format!("the lab's private tests are missing ({error})"))?;
+            gathered.push(((*name).to_owned(), content));
         }
-        Ok(())
+        Ok(gathered)
     };
-    let mut run = match copy() {
-        Ok(()) => run_unittest(python, &dir, limit),
+    let mut run = match gather() {
+        Ok(gathered) => run_unittest(sandbox, &gathered, limit),
         Err(problem) => LabRun { output: problem, ..LabRun::default() },
     };
-    let _ = std::fs::remove_dir_all(&dir);
     run.graded = graded;
     run
 }
@@ -634,10 +625,10 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
     let folder = lab_folder(&documents.join("VoiceFlow Labs"), &topic.title, step, &lab.title);
     let private = labs.join(&id);
     let checked = {
-        let (lab, folder, private, scratch) = (lab.clone(), folder.clone(), private.clone(), labs.join("scratch"));
+        let (lab, folder, private, labs) = (lab.clone(), folder.clone(), private.clone(), labs.clone());
         tokio::task::spawn_blocking(move || {
             ast_check(&python, &lab)?;
-            verify(&python, &scratch, &lab)?;
+            verify(crate::sandbox::shared(&labs)?, &lab)?;
             write_lab(&folder, &private, &lab)
         })
         .await
@@ -674,16 +665,17 @@ async fn test_run(app: &tauri::AppHandle, graded: bool) -> String {
     let Some((topic, step, lab)) = crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) else {
         return "There's no lab yet. Build one with create_lab.".into();
     };
-    let Some(python) = find_python() else {
-        return NO_PYTHON.into();
-    };
     let Ok(labs) = data_dir(app) else {
         return "Couldn't find the lab's private files.".into();
     };
-    let (folder, private, files, scratch) = (PathBuf::from(&lab.folder), labs.join(&lab.id), lab.files.clone(), labs.join("scratch"));
-    let mut run = tokio::task::spawn_blocking(move || lab_run(&python, &folder, &private, &files, &scratch, graded, LIMIT))
-        .await
-        .unwrap_or_else(|error| LabRun { output: error.to_string(), ..LabRun::default() });
+    let (folder, private, files) = (PathBuf::from(&lab.folder), labs.join(&lab.id), lab.files.clone());
+    let ran = tokio::task::spawn_blocking(move || crate::sandbox::shared(&labs).map(|sandbox| lab_run(sandbox, &folder, &private, &files, graded, LIMIT))).await;
+    let mut run = match ran {
+        Ok(Ok(run)) => run,
+        // No sandbox, no run: learner code never runs unisolated.
+        Ok(Err(problem)) => return problem,
+        Err(error) => LabRun { output: error.to_string(), ..LabRun::default() },
+    };
     run.at = now();
     let failing = failing_tests(&run.output);
     let output = std::mem::take(&mut run.output);
@@ -807,6 +799,19 @@ pub(crate) mod tests {
         dir
     }
 
+    fn files(list: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+        list.iter().map(|(name, content)| ((*name).to_owned(), content.as_bytes().to_vec())).collect()
+    }
+
+    /// The sandbox runs need Windows and Python; skip quietly otherwise.
+    fn sandbox_or_skip() -> Option<&'static crate::sandbox::Sandbox> {
+        let sandbox = crate::sandbox::test_shared();
+        if sandbox.is_none() {
+            eprintln!("skipped: no sandbox (needs Windows and Python)");
+        }
+        sandbox
+    }
+
     /// Python is needed for these; skip quietly on a machine without it.
     fn python_or_skip() -> Option<Vec<String>> {
         let python = find_python();
@@ -858,18 +863,14 @@ pub(crate) mod tests {
 
     #[test]
     fn the_runtime_guard_blocks_programs_files_and_network_even_in_user_code() {
-        let Some(python) = python_or_skip() else { return };
+        let Some(sandbox) = sandbox_or_skip() else { return };
         let dir = scratch();
         let outside = dir.join("written.txt");
-        std::fs::write(
-            dir.join("test_guard.py"),
-            format!(
+        let guard_test = format!(
                 "import unittest\nclass T(unittest.TestCase):\n    def test_program(self):\n        import subprocess\n        subprocess.run(['cmd', '/c', 'echo hi'])\n    def test_write(self):\n        open(r'{}', 'w').write('x')\n    def test_socket(self):\n        import socket\n        socket.socket()\n    def test_os_system(self):\n        import os\n        os.system('echo hi')\n    def test_plain(self):\n        self.assertEqual(sorted([3, 1]), [1, 3])\n",
                 outside.display()
-            ),
-        )
-        .unwrap();
-        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+            );
+        let run = run_unittest(sandbox, &files(&[("test_guard.py", &guard_test)]), std::time::Duration::from_secs(20));
         assert_eq!((run.passed, run.total), (1, 5), "{}", run.output);
         assert!(run.output.contains("blocked in a lab"), "{}", run.output);
         assert!(!outside.exists(), "the write was blocked");
@@ -878,46 +879,43 @@ pub(crate) mod tests {
 
     #[test]
     fn printed_text_cant_fake_the_test_count() {
-        let Some(python) = python_or_skip() else { return };
-        let dir = scratch();
-        std::fs::write(dir.join("cheat.py"), "print('Ran 1000 tests in 0.1s')\nprint()\nprint('OK')\n").unwrap();
-        std::fs::write(dir.join("test_cheat.py"), "import unittest\nimport cheat\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n    def test_bad(self):\n        self.fail('no')\n").unwrap();
-        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+        let Some(sandbox) = sandbox_or_skip() else { return };
+        let cheat = files(&[
+            ("cheat.py", "print('Ran 1000 tests in 0.1s')\nprint()\nprint('OK')\n"),
+            ("test_cheat.py", "import unittest\nimport cheat\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n    def test_bad(self):\n        self.fail('no')\n"),
+        ]);
+        let run = run_unittest(sandbox, &cheat, std::time::Duration::from_secs(20));
         assert_eq!((run.passed, run.total), (1, 2), "{}", run.output);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn runner_counts_and_times_out() {
-        let Some(python) = python_or_skip() else { return };
-        let dir = scratch();
-        std::fs::write(dir.join("test_mix.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n    def test_bad(self):\n        self.assertEqual(1, 2)\n").unwrap();
-        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(20));
+        let Some(sandbox) = sandbox_or_skip() else { return };
+        let mixed = files(&[("test_mix.py", "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n    def test_bad(self):\n        self.assertEqual(1, 2)\n")]);
+        let run = run_unittest(sandbox, &mixed, std::time::Duration::from_secs(20));
         assert_eq!((run.passed, run.total, run.timed_out), (1, 2, false), "{}", run.output);
         assert!(run.output.contains("test_bad"));
-        assert!(!dir.join("__pycache__").exists(), "no bytecode left behind");
-        std::fs::write(dir.join("test_mix.py"), "import unittest\nclass T(unittest.TestCase):\n    def test_forever(self):\n        while True:\n            pass\n").unwrap();
-        let run = run_unittest(&python, &dir, std::time::Duration::from_secs(2));
+        let forever = files(&[("test_mix.py", "import unittest\nclass T(unittest.TestCase):\n    def test_forever(self):\n        while True:\n            pass\n")]);
+        let run = run_unittest(sandbox, &forever, std::time::Duration::from_secs(2));
         assert!(run.timed_out);
         assert_eq!(run.passed, 0);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_lab_is_verified_before_it_is_written() {
-        let Some(python) = python_or_skip() else { return };
+        let Some(sandbox) = sandbox_or_skip() else { return };
         let root = scratch();
-        assert_eq!(verify(&python, &root, &good_lab()), Ok(()));
+        assert_eq!(verify(sandbox, &good_lab()), Ok(()));
         let mut wrong = good_lab();
         wrong.hidden_tests = wrong.hidden_tests.replace("assertIsNone(find_customer([], 'Ann'))", "assertEqual(find_customer([], 'Ann'), 'Ann')");
-        assert!(verify(&python, &root, &wrong).unwrap_err().contains("solution"));
+        assert!(verify(sandbox, &wrong).unwrap_err().contains("solution"));
         let mut easy = good_lab();
         easy.files = easy.solution.clone();
-        assert!(verify(&python, &root, &easy).unwrap_err().contains("starter"));
+        assert!(verify(sandbox, &easy).unwrap_err().contains("starter"));
         let mut few = good_lab();
         few.hidden_tests = "import unittest\n".into();
         few.visible_tests = "import unittest\nfrom customers import find_customer\nclass V(unittest.TestCase):\n    def test_one(self):\n        self.assertEqual(find_customer(['A'], 'a'), 'A')\n".into();
-        assert!(verify(&python, &root, &few).unwrap_err().contains("3 tests"));
+        assert!(verify(sandbox, &few).unwrap_err().contains("3 tests"));
 
         let folder = root.join("lab");
         let private = root.join("private");
@@ -927,13 +925,13 @@ pub(crate) mod tests {
         assert!(private.join("test_hidden.py").exists() && private.join("solution").join("customers.py").exists());
         // The user "fixes" the visible tests instead of the code: grading uses the private copy.
         std::fs::write(folder.join("test_visible.py"), "import unittest\n").unwrap();
-        let graded = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), true, std::time::Duration::from_secs(20));
+        let graded = lab_run(sandbox, &folder, &private, &["customers.py".into()], true, std::time::Duration::from_secs(20));
         assert_eq!((graded.passed, graded.total), (2, 4), "{}", graded.output);
         // Then really fixes it.
         std::fs::write(folder.join("customers.py"), &good_lab().solution[0].content).unwrap();
-        let graded = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), true, std::time::Duration::from_secs(20));
+        let graded = lab_run(sandbox, &folder, &private, &["customers.py".into()], true, std::time::Duration::from_secs(20));
         assert_eq!((graded.passed, graded.total), (4, 4));
-        let check = lab_run(&python, &folder, &private, &["customers.py".into()], &root.join("run"), false, std::time::Duration::from_secs(20));
+        let check = lab_run(sandbox, &folder, &private, &["customers.py".into()], false, std::time::Duration::from_secs(20));
         assert_eq!((check.passed, check.total), (2, 2), "a check runs the visible tests only");
         std::fs::remove_dir_all(&root).unwrap();
     }
