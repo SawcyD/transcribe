@@ -1,0 +1,473 @@
+//! Flow Learn: the built-in binary search lab. Its content is authored
+//! (src-tauri/labs/binary-search), so progress steps, feedback and hints
+//! match the tests exactly. Check step, Hint and Submit lab are one set of
+//! functions shared by the Learning window, the VS Code extension (through
+//! bridge.rs) and voice. All learner code runs in the sandbox.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::labs::{Lab, LabFile, LabRun, NewLab, Submission, TestResult};
+
+pub const BUILTIN: &str = "binary-search";
+
+const STARTER: &str = include_str!("../labs/binary-search/search.py");
+const VISIBLE: &str = include_str!("../labs/binary-search/test_visible.py");
+const HIDDEN: &str = include_str!("../labs/binary-search/test_hidden.py");
+const SOLUTION: &str = include_str!("../labs/binary-search/solution/search.py");
+pub const README: &str = include_str!("../labs/binary-search/README.md");
+const CONTENT: &str = include_str!("../labs/binary-search/lab.json");
+
+#[derive(Debug, Deserialize)]
+pub struct Content {
+    pub title: String,
+    pub task: String,
+    pub story: String,
+    pub steps: Vec<StepContent>,
+    pub feedback: BTreeMap<String, String>,
+    pub hidden_improvement: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StepContent {
+    pub title: String,
+    pub tests: Vec<String>,
+    pub hints: Vec<String>,
+    pub strength: String,
+    pub improvement: String,
+}
+
+/// The lab's authored content (checked by a test, so it always parses).
+pub fn content() -> &'static Content {
+    static PARSED: std::sync::OnceLock<Content> = std::sync::OnceLock::new();
+    PARSED.get_or_init(|| serde_json::from_str(CONTENT).expect("lab.json is checked by tests"))
+}
+
+/// The lab as files, in the shape v3 labs are written and verified.
+pub fn new_lab() -> NewLab {
+    let content = content();
+    NewLab {
+        title: content.title.clone(),
+        story: content.story.clone(),
+        task: content.task.clone(),
+        files: vec![LabFile { name: "search.py".into(), content: STARTER.into() }],
+        visible_tests: VISIBLE.into(),
+        hidden_tests: HIDDEN.into(),
+        solution: vec![LabFile { name: "search.py".into(), content: SOLUTION.into() }],
+    }
+}
+
+/// Each step is done when every one of its tests passed.
+pub fn progress(content: &Content, tests: &[TestResult]) -> Vec<bool> {
+    let passed = |name: &String| tests.iter().any(|test| &test.name == name && test.passed);
+    content.steps.iter().map(|step| step.tests.iter().all(passed)).collect()
+}
+
+/// The first step not done yet (from 0), if any.
+fn current(progress: &[bool]) -> Option<usize> {
+    progress.iter().position(|done| !done)
+}
+
+const LOOP_FEEDBACK: &str = "The tests were stopped: your loop never ended. Make sure low or high moves every time round, so the range keeps shrinking.";
+
+/// What the tutor says after Check step: the authored explanation of the
+/// current step's first failing test, plus that test's own message.
+pub fn check_feedback(content: &Content, run: &LabRun, progress: &[bool]) -> String {
+    if run.timed_out {
+        return LOOP_FEEDBACK.into();
+    }
+    if run.total == 0 {
+        let why = run.output.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("it stopped before any test ran");
+        return format!("Your code didn't run: {why}");
+    }
+    let Some(step) = current(progress) else {
+        return format!("All {} steps pass. Submit the lab when you're ready.", progress.len());
+    };
+    let failing = content.steps[step].tests.iter().find_map(|name| run.tests.iter().find(|test| &test.name == name && !test.passed));
+    match failing {
+        Some(test) => {
+            let explained = content.feedback.get(&test.name).cloned().unwrap_or_else(|| format!("{} is failing.", test.name));
+            if test.message.is_empty() { explained } else { format!("{explained}\n{}: {}", test.name, test.message) }
+        }
+        None => format!("Next: {}.", content.steps[step].title),
+    }
+}
+
+/// The next hint for the current step; never the solution.
+pub fn next_hint(content: &Content, lab: &mut Lab) -> String {
+    lab.progress.resize(content.steps.len(), false);
+    lab.hint_level.resize(content.steps.len(), 0);
+    let Some(step) = current(&lab.progress) else {
+        return "Every step passes. Submit the lab when you're ready.".into();
+    };
+    let level = usize::from(lab.hint_level[step]);
+    match content.steps[step].hints.get(level) {
+        Some(hint) => {
+            lab.hint_level[step] = lab.hint_level[step].saturating_add(1);
+            hint.clone()
+        }
+        None => "That's all the hints for this step. Try Check step to see exactly what's failing.".into(),
+    }
+}
+
+/// A graded run as the learner sees it: score, one strength, one next
+/// improvement. Hidden tests show up only as "an edge case", never by name.
+pub fn submission(content: &Content, run: &LabRun, at: &str) -> Submission {
+    let done = progress(content, &run.tests);
+    let strength = done
+        .iter()
+        .rposition(|step| *step)
+        .map_or_else(|| "You've made a start: the function runs and the tests can call it.".to_owned(), |step| content.steps[step].strength.clone());
+    let improvement = if run.timed_out {
+        LOOP_FEEDBACK.to_owned()
+    } else if let Some(step) = current(&done) {
+        content.steps[step].improvement.clone()
+    } else if run.passed < run.total {
+        content.hidden_improvement.clone()
+    } else {
+        "Nothing to fix. Next, try explaining out loud why your loop always ends.".to_owned()
+    };
+    Submission { at: at.to_owned(), score: crate::labs::percent(run), passed: run.passed, total: run.total, strength, improvement }
+}
+
+/// One step as the lab view shows it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepView {
+    pub title: String,
+    pub done: bool,
+}
+
+/// The latest check, as shown in VS Code and the window (visible tests only).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckView {
+    pub at: String,
+    pub passed: usize,
+    pub total: usize,
+    pub timed_out: bool,
+    pub tests: Vec<TestResult>,
+}
+
+/// Everything the extension and the lab view show. Hidden tests, the
+/// solution and private paths are never in it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabView {
+    pub id: String,
+    pub title: String,
+    pub task: String,
+    pub folder: String,
+    pub files: Vec<String>,
+    pub steps: Vec<StepView>,
+    /// The current step, from 1; None when every step passes.
+    pub current: Option<usize>,
+    pub feedback: String,
+    pub last_check: Option<CheckView>,
+    pub submission: Option<Submission>,
+}
+
+pub fn view(lab: &Lab) -> LabView {
+    let content = content();
+    let mut done = lab.progress.clone();
+    done.resize(content.steps.len(), false);
+    LabView {
+        id: lab.id.clone(),
+        title: content.title.clone(),
+        task: content.task.clone(),
+        folder: lab.folder.clone(),
+        files: std::iter::once("README.md".to_owned()).chain(lab.files.iter().cloned()).chain(std::iter::once("test_visible.py".to_owned())).collect(),
+        steps: content.steps.iter().zip(&done).map(|(step, done)| StepView { title: step.title.clone(), done: *done }).collect(),
+        current: current(&done).map(|step| step + 1),
+        feedback: lab.feedback.clone(),
+        last_check: lab.last_check.as_ref().map(|run| CheckView { at: run.at.clone(), passed: run.passed, total: run.total, timed_out: run.timed_out, tests: run.tests.clone() }),
+        submission: lab.submission.clone(),
+    }
+}
+
+/// Where a lab sits in the store: (topic, step, lab) indexes.
+fn locate(learning: &crate::learning::Learning, id: &str) -> Option<(usize, usize, usize)> {
+    learning.topics.iter().enumerate().find_map(|(t, topic)| {
+        topic.steps.iter().enumerate().find_map(|(s, step)| step.labs.iter().position(|lab| lab.id == id).map(|l| (t, s, l)))
+    })
+}
+
+/// The built-in lab whose folder is `folder`, if any (paths compared after
+/// resolving them, so the extension can't name anything else).
+pub fn lab_for_folder(learning: &crate::learning::Learning, folder: &std::path::Path) -> Option<Lab> {
+    let wanted = folder.canonicalize().ok()?;
+    learning
+        .topics
+        .iter()
+        .flat_map(|topic| &topic.steps)
+        .flat_map(|step| &step.labs)
+        .find(|lab| lab.builtin == BUILTIN && std::path::Path::new(&lab.folder).canonicalize().is_ok_and(|path| path == wanted))
+        .cloned()
+}
+
+pub fn find_lab(learning: &crate::learning::Learning, id: &str) -> Option<Lab> {
+    locate(learning, id).map(|(t, s, l)| learning.topics[t].steps[s].labs[l].clone())
+}
+
+/// Lab ids that changed, for the extension's live updates.
+pub fn changes() -> &'static tokio::sync::broadcast::Sender<String> {
+    static CHANNEL: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> = std::sync::OnceLock::new();
+    CHANNEL.get_or_init(|| tokio::sync::broadcast::channel(32).0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Check,
+    Hint,
+    Submit,
+}
+
+// ponytail: one lock for every lab action; per-lab locks if several labs
+// ever run at once.
+static ACTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const TOPIC: &str = "Data structures and algorithms";
+const STEP: &str = "Binary search";
+
+/// Opens the binary search lab: the existing one if its folder is still
+/// there, else a fresh copy. Opens VS Code and the learning window.
+pub async fn start(app: &tauri::AppHandle) -> Result<LabView, String> {
+    use tauri::Manager;
+    let _guard = ACTIONS.lock().await;
+    let learning = crate::learning::read(app).map_err(|error| error.to_string())?;
+    let existing = learning.topics.iter().flat_map(|topic| &topic.steps).flat_map(|step| &step.labs).filter(|lab| lab.builtin == BUILTIN && std::path::Path::new(&lab.folder).join("search.py").is_file()).max_by(|a, b| a.created.cmp(&b.created)).cloned();
+    let lab = match existing {
+        Some(lab) => lab,
+        None => {
+            let labs = crate::labs::data_dir(app)?;
+            let documents = app.path().document_dir().map_err(|error| error.to_string())?;
+            let topic_title = learning.topics.iter().find(|topic| topic.title.eq_ignore_ascii_case(TOPIC)).map_or(TOPIC.to_owned(), |topic| topic.title.clone());
+            let step_number = learning
+                .topics
+                .iter()
+                .find(|topic| topic.title.eq_ignore_ascii_case(TOPIC))
+                .map_or(1, |topic| topic.steps.iter().position(|step| step.title.eq_ignore_ascii_case(STEP)).unwrap_or(topic.steps.len()) + 1);
+            let id = uuid::Uuid::new_v4().to_string();
+            let folder = crate::labs::lab_folder(&documents.join("VoiceFlow Labs"), &topic_title, step_number, STEP);
+            let private = labs.join(&id);
+            let written = {
+                let (folder, private) = (folder.clone(), private.clone());
+                let marker = serde_json::json!({ "lab": BUILTIN, "id": id }).to_string();
+                tokio::task::spawn_blocking(move || {
+                    crate::labs::write_lab(&folder, &private, &new_lab())?;
+                    std::fs::write(folder.join("README.md"), README).map_err(|error| error.to_string())?;
+                    std::fs::write(folder.join(".flowlab"), marker).map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            };
+            written?;
+            Lab {
+                id,
+                title: content().title.clone(),
+                story: content().story.clone(),
+                task: content().task.clone(),
+                folder: folder.to_string_lossy().into_owned(),
+                files: vec!["search.py".into()],
+                created: chrono::Local::now().to_rfc3339(),
+                builtin: BUILTIN.into(),
+                progress: vec![false; content().steps.len()],
+                feedback: "Start with step 1. Use Check step whenever you want to see where you are.".into(),
+                ..Lab::default()
+            }
+        }
+    };
+    let record = lab.clone();
+    crate::learning::update(app, |learning| {
+        let topic = match learning.topics.iter().position(|topic| topic.title.eq_ignore_ascii_case(TOPIC)) {
+            Some(index) => index,
+            None => {
+                learning.topics.push(crate::learning::Topic { id: uuid::Uuid::new_v4().to_string(), title: TOPIC.into(), updated: chrono::Local::now().to_rfc3339(), ..Default::default() });
+                learning.topics.len() - 1
+            }
+        };
+        let topic_ref = &mut learning.topics[topic];
+        let step = match topic_ref.steps.iter().position(|step| step.title.eq_ignore_ascii_case(STEP)) {
+            Some(index) => index,
+            None => {
+                topic_ref.steps.push(crate::learning::Step {
+                    title: STEP.into(),
+                    summary: content().task.clone(),
+                    source_title: "roadmap.sh: Data Structures and Algorithms".into(),
+                    source_url: "https://roadmap.sh/datastructures-and-algorithms".into(),
+                    ..Default::default()
+                });
+                topic_ref.steps.len() - 1
+            }
+        };
+        if !topic_ref.steps[step].labs.iter().any(|saved| saved.id == record.id) {
+            topic_ref.steps[step].labs.push(record);
+        }
+        topic_ref.focus = step + 1;
+        learning.active.clone_from(&topic_ref.id);
+        Ok(())
+    })?;
+    let _ = crate::learning::show(app);
+    let folder = std::path::PathBuf::from(&lab.folder);
+    let _ = tokio::task::spawn_blocking(move || crate::labs::open_in_editor(&folder)).await;
+    let _ = changes().send(lab.id.clone());
+    Ok(view(&lab))
+}
+
+/// Check step, Hint or Submit lab on a built-in lab. One at a time.
+pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<LabView, String> {
+    let _guard = ACTIONS.lock().await;
+    let lab = crate::learning::read(app).ok().and_then(|learning| find_lab(&learning, id)).filter(|lab| lab.builtin == BUILTIN).ok_or("That lab isn't open in Flow any more.")?;
+    let now = chrono::Local::now().to_rfc3339();
+    let run = match action {
+        Action::Hint => None,
+        Action::Check | Action::Submit => {
+            let labs = crate::labs::data_dir(app)?;
+            let (folder, private, files, graded) = (std::path::PathBuf::from(&lab.folder), labs.join(&lab.id), lab.files.clone(), action == Action::Submit);
+            let ran = tokio::task::spawn_blocking(move || crate::sandbox::shared(&labs).map(|sandbox| crate::labs::lab_run(sandbox, &folder, &private, &files, graded, std::time::Duration::from_secs(20))))
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut run = ran?;
+            run.at.clone_from(&now);
+            Some(run)
+        }
+    };
+    let updated = crate::learning::update(app, |learning| {
+        let (t, s, l) = locate(learning, id).ok_or("That lab isn't open in Flow any more.")?;
+        let lab = &mut learning.topics[t].steps[s].labs[l];
+        let content = content();
+        match (action, run) {
+            (Action::Hint, _) => lab.feedback = next_hint(content, lab),
+            (Action::Check, Some(run)) => {
+                lab.progress = progress(content, &run.tests);
+                lab.feedback = check_feedback(content, &run, &lab.progress);
+                lab.runs.push(run.clone());
+                lab.last_check = Some(run);
+            }
+            (Action::Submit, Some(mut run)) => {
+                let submitted = submission(content, &run, &now);
+                lab.progress = progress(content, &run.tests);
+                lab.feedback = format!("Score {}% ({}/{} tests). Strength: {} Next: {}", submitted.score, submitted.passed, submitted.total, submitted.strength, submitted.improvement);
+                // Hidden tests ran in this run: keep only counts and visible results.
+                run.output.clear();
+                run.failing.retain(|name| !name.ends_with("(hidden)"));
+                lab.runs.push(run);
+                lab.submission = Some(submitted);
+            }
+            _ => {}
+        }
+        Ok(lab.clone())
+    })?;
+    let _ = changes().send(id.to_owned());
+    Ok(view(&updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(name: &str, passed: bool) -> TestResult {
+        TestResult { name: name.into(), passed, message: if passed { String::new() } else { format!("AssertionError: {name} failed") } }
+    }
+
+    fn run(results: &[(&str, bool)]) -> LabRun {
+        let tests: Vec<TestResult> = results.iter().map(|(name, passed)| result(name, *passed)).collect();
+        let passed = tests.iter().filter(|test| test.passed).count();
+        LabRun { passed, total: tests.len(), tests, ..LabRun::default() }
+    }
+
+    const ALL: [&str; 5] = ["test_empty_list", "test_found_middle", "test_found_first", "test_found_last", "test_target_absent"];
+
+    #[test]
+    fn content_parses_and_every_step_test_exists() {
+        let content = content();
+        assert_eq!(content.steps.len(), 4);
+        for step in &content.steps {
+            assert!(!step.hints.is_empty() && !step.strength.is_empty() && !step.improvement.is_empty());
+            for test in &step.tests {
+                assert!(VISIBLE.contains(&format!("def {test}(")), "{test} isn't in test_visible.py");
+                assert!(content.feedback.contains_key(test), "{test} has no feedback");
+            }
+        }
+    }
+
+    #[test]
+    fn no_hint_or_feedback_gives_the_solution_away() {
+        let content = content();
+        let lines: Vec<String> = SOLUTION.lines().map(|line| line.trim().replace(' ', "")).filter(|line| line.len() > 8 && !line.starts_with("def") && !line.starts_with("\"\"\"")).collect();
+        let texts = content.steps.iter().flat_map(|step| step.hints.iter().chain([&step.strength, &step.improvement])).chain(content.feedback.values());
+        for text in texts {
+            let squashed = text.replace(' ', "");
+            for line in &lines {
+                assert!(!squashed.contains(line.as_str()), "\"{text}\" contains the solution line {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn steps_are_done_when_all_their_tests_pass() {
+        let content = content();
+        assert_eq!(progress(content, &run(&ALL.map(|name| (name, false))).tests), [false; 4]);
+        let partial = run(&[("test_empty_list", true), ("test_found_middle", true), ("test_found_first", true), ("test_found_last", true), ("test_target_absent", false)]);
+        assert_eq!(progress(content, &partial.tests), [true, true, true, false], "step 4 needs both of its tests");
+        assert_eq!(progress(content, &[]), [false; 4], "no results, nothing done");
+    }
+
+    #[test]
+    fn check_explains_the_first_failure_of_the_current_step() {
+        let content = content();
+        let checked = run(&[("test_empty_list", true), ("test_found_middle", true), ("test_found_first", true), ("test_found_last", false), ("test_target_absent", false)]);
+        let feedback = check_feedback(content, &checked, &progress(content, &checked.tests));
+        assert!(feedback.starts_with("When the middle value is too small, move low past mid."), "{feedback}");
+        assert!(feedback.contains("AssertionError: test_found_last failed"), "the test's own message is included: {feedback}");
+        let done = run(&ALL.map(|name| (name, true)));
+        assert!(check_feedback(content, &done, &progress(content, &done.tests)).contains("Submit"));
+        let looping = LabRun { timed_out: true, ..LabRun::default() };
+        assert!(check_feedback(content, &looping, &[false; 4]).contains("loop"));
+        let broken = LabRun { output: "  File \"search.py\", line 3\nSyntaxError: invalid syntax".into(), ..LabRun::default() };
+        assert!(check_feedback(content, &broken, &[false; 4]).contains("SyntaxError: invalid syntax"));
+    }
+
+    #[test]
+    fn hints_go_one_at_a_time_for_the_current_step_then_stop() {
+        let content = content();
+        let mut lab = Lab { progress: vec![true, false, false, false], ..Lab::default() };
+        let hints: Vec<String> = (0..4).map(|_| next_hint(content, &mut lab)).collect();
+        assert_eq!(hints[0], content.steps[1].hints[0], "step 1 is done, so hints are for step 2");
+        assert_eq!(hints[2], content.steps[1].hints[2]);
+        assert!(hints[3].contains("That's all the hints"), "{}", hints[3]);
+        let mut finished = Lab { progress: vec![true; 4], ..Lab::default() };
+        assert!(next_hint(content, &mut finished).contains("Submit"));
+    }
+
+    #[test]
+    fn a_submission_names_a_strength_and_one_improvement_but_no_hidden_test() {
+        let content = content();
+        let mut graded = run(&[("test_empty_list", true), ("test_found_middle", true), ("test_found_first", true), ("test_found_last", false), ("test_target_absent", false)]);
+        graded.total = 12; // 5 visible + 7 hidden
+        graded.passed = 7;
+        graded.failing = vec!["test_found_last (visible)".into(), "test_single_found (hidden)".into()];
+        let submitted = submission(content, &graded, "t");
+        assert_eq!((submitted.score, submitted.passed, submitted.total), (58, 7, 12));
+        assert_eq!(submitted.strength, content.steps[2].strength, "the furthest finished step");
+        assert_eq!(submitted.improvement, content.steps[3].improvement, "the first unfinished step");
+        let only_hidden = LabRun { passed: 10, total: 12, tests: run(&ALL.map(|name| (name, true))).tests, failing: vec!["test_single_found (hidden)".into()], ..LabRun::default() };
+        let submitted = submission(content, &only_hidden, "t");
+        assert_eq!(submitted.improvement, content.hidden_improvement);
+        assert!(!format!("{submitted:?}").contains("single_found"), "hidden names never come out");
+    }
+
+    #[test]
+    fn the_content_is_a_real_lab() {
+        let Some(sandbox) = crate::sandbox::test_shared() else {
+            eprintln!("skipped: no sandbox");
+            return;
+        };
+        assert_eq!(crate::labs::verify(sandbox, &new_lab()), Ok(()), "the solution passes everything, the starter fails something");
+        let starter = vec![("search.py".to_owned(), STARTER.as_bytes().to_vec()), ("test_visible.py".to_owned(), VISIBLE.as_bytes().to_vec())];
+        let checked = crate::labs::run_unittest(sandbox, &starter, std::time::Duration::from_secs(20));
+        assert_eq!((checked.passed, checked.total), (0, 5), "the starter fails every visible test: {}", checked.output);
+        assert!(checked.tests.iter().all(|test| !test.passed && !test.message.is_empty()));
+    }
+}

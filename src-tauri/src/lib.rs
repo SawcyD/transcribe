@@ -20,6 +20,7 @@ mod learning;
 mod lessons;
 mod labs;
 mod sandbox;
+mod flowlab;
 mod notes;
 mod resume;
 mod personality;

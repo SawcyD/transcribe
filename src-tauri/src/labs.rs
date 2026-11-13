@@ -32,6 +32,18 @@ pub struct LabRun {
     pub output: String,
     /// Failing tests, as "name (visible)" or "name (hidden)".
     pub failing: Vec<String>,
+    /// Each visible test's result. Hidden tests never appear here.
+    pub tests: Vec<TestResult>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TestResult {
+    /// The test method's name, like test_found_last.
+    pub name: String,
+    pub passed: bool,
+    /// The failure's last line, like "AssertionError: 4 != 6 : expected index 6".
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -47,6 +59,28 @@ pub struct Lab {
     pub files: Vec<String>,
     pub created: String,
     pub runs: Vec<LabRun>,
+    /// "binary-search" for a built-in lab (see flowlab.rs); empty for Flow's own.
+    pub builtin: String,
+    /// Built-in labs: each progress step done, from the latest check.
+    pub progress: Vec<bool>,
+    /// Built-in labs: hints given so far, per step.
+    pub hint_level: Vec<u8>,
+    /// Built-in labs: the tutor's latest feedback.
+    pub feedback: String,
+    pub last_check: Option<LabRun>,
+    pub submission: Option<Submission>,
+}
+
+/// A built-in lab's graded submission, as shown to the learner.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Submission {
+    pub at: String,
+    pub score: u8,
+    pub passed: usize,
+    pub total: usize,
+    pub strength: String,
+    pub improvement: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -129,16 +163,27 @@ pub fn text_filter(lab: &NewLab) -> Result<(), String> {
     Ok(())
 }
 
-/// (passed, total, failing) from the runner's own result line: the last
-/// `FLOW-RESULT {json}` on stderr, written from unittest's result object
-/// just before the runner exits. None when the run never got that far.
-pub fn parse_result(stderr: &str) -> Option<(usize, usize, Vec<String>)> {
+/// (passed, total, failing, visible test results) from the runner's own
+/// result line: the last `FLOW-RESULT {json}` on stderr, written from
+/// unittest's result object just before the runner exits. None when the run
+/// never got that far.
+pub fn parse_result(stderr: &str) -> Option<(usize, usize, Vec<String>, Vec<TestResult>)> {
     let line = stderr.lines().rev().find_map(|line| line.strip_prefix("FLOW-RESULT "))?;
     let result: serde_json::Value = serde_json::from_str(line).ok()?;
     let count = |key: &str| result[key].as_u64().and_then(|value| usize::try_from(value).ok());
     let (passed, total) = (count("passed")?, count("total")?);
-    let failing = result["failing"].as_array()?.iter().filter_map(|id| id.as_str()).take(50).map(label).collect();
-    Some((passed.min(total), total, failing))
+    let ids = |key: &str| -> Vec<String> { result[key].as_array().into_iter().flatten().filter_map(|id| id.as_str()).take(50).map(str::to_owned).collect() };
+    let failing_ids = ids("failing");
+    let failing = failing_ids.iter().map(|id| label(id)).collect();
+    let method = |id: &str| id.rsplit('.').next().unwrap_or(id).chars().filter(|c| c.is_alphanumeric() || *c == '_').take(80).collect::<String>();
+    let visible = |id: &&String| !id.starts_with("test_hidden.");
+    let mut tests: Vec<TestResult> = ids("passing").iter().filter(visible).map(|id| TestResult { name: method(id), passed: true, message: String::new() }).collect();
+    tests.extend(failing_ids.iter().filter(visible).map(|id| TestResult {
+        name: method(id),
+        passed: false,
+        message: result["messages"][id.as_str()].as_str().unwrap_or_default().chars().take(300).collect(),
+    }));
+    Some((passed.min(total), total, failing, tests))
 }
 
 /// "test_hidden.Hidden.test_empty" -> "test_empty (hidden)". Only the method
@@ -269,11 +314,21 @@ def guard(event, args):
         raise RuntimeError(f"{event} is blocked in a lab: labs are plain Python logic")
 sys.addaudithook(guard)
 import unittest
-program = unittest.main(module=None, argv=["python -m unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"], exit=False)
+class Recorder(unittest.TextTestResult):
+    # unittest empties its suites as tests finish, so passes are noted here.
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passing_ids = getattr(self, "passing_ids", []) + [test.id()]
+runner = unittest.TextTestRunner(verbosity=2, resultclass=Recorder)
+program = unittest.main(module=None, argv=["python -m unittest", "discover", "-s", ".", "-t", ".", "-p", "test_*.py", "-v"], exit=False, testRunner=runner)
 result = program.result
-failing = [test.id() for test, _ in result.failures + result.errors]
+failed = result.failures + result.errors
+failing = [test.id() for test, _ in failed]
+passing = getattr(result, "passing_ids", [])
+# Visible tests only: a hidden test's message would give it away.
+messages = {test.id(): (text.strip().splitlines() or [""])[-1][:300] for test, text in failed if not test.id().startswith("test_hidden.")}
 passed = result.testsRun - len(result.failures) - len(result.errors) - len(result.unexpectedSuccesses)
-sys.__stderr__.write("\nFLOW-RESULT " + json.dumps({"passed": passed, "total": result.testsRun, "failing": failing}) + "\n")
+sys.__stderr__.write("\nFLOW-RESULT " + json.dumps({"passed": passed, "total": result.testsRun, "failing": failing, "passing": passing, "messages": messages}) + "\n")
 sys.__stderr__.flush()
 # Straight out: no atexit hooks run after the result, so none can add a fake one.
 os._exit(0)
@@ -404,10 +459,10 @@ pub fn run_unittest(sandbox: &crate::sandbox::Sandbox, files: &[(String, Vec<u8>
     match sandbox.run_python(files, GUARDED_UNITTEST, limit) {
         Ok(crate::sandbox::Ran { stdout, stderr, timed_out, .. }) => {
             // unittest reports on stderr; anything the code printed is on stdout.
-            let (passed, total, failing) = if timed_out { None } else { parse_result(&stderr) }.unwrap_or_default();
+            let (passed, total, failing, tests) = if timed_out { None } else { parse_result(&stderr) }.unwrap_or_default();
             let output = format!("{stdout}{stderr}");
             let output = if timed_out { format!("{}\n[Stopped after {} seconds: is there a loop that never ends?]", output, limit.as_secs()) } else { output };
-            LabRun { passed, total, timed_out, failing, output: tail(&output), ..LabRun::default() }
+            LabRun { passed, total, timed_out, failing, tests, output: tail(&output), ..LabRun::default() }
         }
         Err(problem) => LabRun { output: problem, ..LabRun::default() },
     }
@@ -567,6 +622,12 @@ pub fn open_in_editor(folder: &Path) -> String {
     if cfg!(windows) {
         code.args(["/C", "code"]);
     }
+    // A built-in lab (it has a .flowlab marker) opens with the Flow Lab
+    // extension when this dev build has it beside the app's source.
+    let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("vscode-extension");
+    if folder.join(".flowlab").is_file() && extension.join("package.json").is_file() {
+        code.arg(format!("--extensionDevelopmentPath={}", extension.display()));
+    }
     code.arg(folder).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
@@ -582,7 +643,7 @@ pub fn open_in_editor(folder: &Path) -> String {
     }
 }
 
-fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     app.path().app_data_dir().map(|dir| dir.join("labs")).map_err(|error| error.to_string())
 }
@@ -637,7 +698,7 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
         folder: folder.to_string_lossy().into_owned(),
         files: lab.files.iter().map(|file| file.name.clone()).collect(),
         created: now(),
-        runs: Vec::new(),
+        ..Lab::default()
     };
     let saved = crate::learning::update(app, |learning| {
         let topic = learning.topics.iter_mut().find(|saved| saved.id == topic.id).ok_or("That topic was removed.")?;
@@ -765,9 +826,17 @@ pub(crate) mod tests {
     #[test]
     fn reads_the_runners_last_result_line() {
         let stderr = "test_a ... ok\nFLOW-RESULT {\"passed\": 99, \"total\": 99, \"failing\": []}\nRan 2 tests\nFLOW-RESULT {\"passed\": 1, \"total\": 3, \"failing\": [\"test_visible.V.test_case\", \"test_hidden.H.test_empty\"]}\n";
-        assert_eq!(parse_result(stderr), Some((1, 3, vec!["test_case (visible)".to_owned(), "test_empty (hidden)".to_owned()])));
+        let (passed, total, failing, _) = parse_result(stderr).unwrap();
+        assert_eq!((passed, total, failing), (1, 3, vec!["test_case (visible)".to_owned(), "test_empty (hidden)".to_owned()]));
         assert_eq!(parse_result("Ran 4 tests\n\nOK\n"), None, "unittest's own text doesn't count");
-        assert_eq!(parse_result("FLOW-RESULT {\"passed\": 9, \"total\": 2, \"failing\": []}"), Some((2, 2, vec![])), "never more passed than ran");
+        assert_eq!(parse_result("FLOW-RESULT {\"passed\": 9, \"total\": 2, \"failing\": []}").map(|result| (result.0, result.1)), Some((2, 2)), "never more passed than ran");
+        // Visible results carry messages; hidden ones never appear.
+        let line = "FLOW-RESULT {\"passed\": 1, \"total\": 3, \"failing\": [\"test_visible.V.test_last\", \"test_hidden.H.test_empty\"], \"passing\": [\"test_visible.V.test_first\"], \"messages\": {\"test_visible.V.test_last\": \"AssertionError: 4 != 6\"}}";
+        let tests = parse_result(line).unwrap().3;
+        assert_eq!(tests, vec![
+            TestResult { name: "test_first".into(), passed: true, message: String::new() },
+            TestResult { name: "test_last".into(), passed: false, message: "AssertionError: 4 != 6".into() },
+        ]);
         assert_eq!(parse_result("FLOW-RESULT nonsense"), None);
     }
 

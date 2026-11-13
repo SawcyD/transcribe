@@ -1,0 +1,58 @@
+{
+  "title": "Binary search",
+  "task": "Implement binary search on a sorted list. Return the index of target if present, otherwise -1.",
+  "story": "Halve the search range on every comparison instead of scanning the whole list.",
+  "steps": [
+    {
+      "title": "Set low and high bounds",
+      "tests": ["test_empty_list"],
+      "hints": [
+        "Two indexes mark the part of the list that's still worth searching. Where should they start?",
+        "At the start, the range is the whole list: from the first index to the last one.",
+        "If the range is already empty, there's nothing to find. What should the function return then?"
+      ],
+      "strength": "You set up the search range correctly, including the empty-list case.",
+      "improvement": "Start the range at the first and last index, and return -1 when there's nothing left to search."
+    },
+    {
+      "title": "Compute mid and compare to target",
+      "tests": ["test_found_middle"],
+      "hints": [
+        "Look at the item halfway between low and high.",
+        "Integer division gives a whole-number middle index.",
+        "If the middle value equals the target, you've found it: return that index."
+      ],
+      "strength": "You compute the middle of the range and recognise a match.",
+      "improvement": "Compute the middle index from low and high each time round the loop, and return it on a match."
+    },
+    {
+      "title": "Handle the case when mid value is too large (move high)",
+      "tests": ["test_found_first"],
+      "hints": [
+        "If the middle value is bigger than the target, which half can't contain the target?",
+        "Everything from mid upwards is too big, mid included. The top of the range should drop below mid."
+      ],
+      "strength": "You narrow the range from the top when the middle is too large.",
+      "improvement": "When the middle value is too large, move high to just below mid."
+    },
+    {
+      "title": "Handle the case when mid value is too small (move low)",
+      "tests": ["test_found_last", "test_target_absent"],
+      "hints": [
+        "If the middle value is smaller than the target, which half can you throw away?",
+        "Everything from mid downwards is too small, mid included. The bottom of the range should move past mid.",
+        "The loop must stop once low passes high, and then the target isn't there."
+      ],
+      "strength": "You narrow the range from the bottom and stop cleanly when the target is missing.",
+      "improvement": "When the middle value is too small, move low past mid, and stop the loop once low passes high."
+    }
+  ],
+  "feedback": {
+    "test_empty_list": "With an empty list there's nothing to search, so the function should return -1.",
+    "test_found_middle": "The target is right in the middle. Compute mid from low and high, and return it when the middle value equals the target.",
+    "test_found_first": "When the middle value is too large, the target is to the left: move high below mid.",
+    "test_found_last": "When the middle value is too small, move low past mid.",
+    "test_target_absent": "When the target isn't in the list, the loop has to end once low passes high, and then return -1."
+  },
+  "hidden_improvement": "Your search misses an edge case. Try a one-item list, a target smaller or bigger than everything, and repeated values."
+}
