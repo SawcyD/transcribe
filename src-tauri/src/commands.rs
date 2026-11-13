@@ -565,6 +565,20 @@ pub fn flowlab_view(app: AppHandle, id: String) -> Result<crate::flowlab::LabVie
     crate::flowlab::find_lab(&learning, &id).filter(|lab| lab.builtin == crate::flowlab::BUILTIN).map(|lab| crate::flowlab::view(&lab)).ok_or_else(|| AppError::Configuration("that lab isn't open".into()))
 }
 
+/// My Code Replay: the open binary search lab's own search.py, traced in the
+/// sandbox. Only that lab's folder is read.
+#[tauri::command]
+pub async fn flowlab_trace(app: AppHandle, nums: Vec<i64>, target: i64) -> Result<crate::flowlab::Trace, AppError> {
+    let learning = crate::learning::read(&app)?;
+    let lab = crate::flowlab::open_builtin(&learning).ok_or_else(|| AppError::Configuration("start the binary search lab first, so there's code to replay".into()))?;
+    let code = std::fs::read_to_string(std::path::Path::new(&lab.folder).join("search.py")).map_err(|error| AppError::Configuration(format!("couldn't read search.py: {error}")))?;
+    let labs = crate::labs::data_dir(&app).map_err(AppError::Configuration)?;
+    tokio::task::spawn_blocking(move || crate::sandbox::shared(&labs).map(|sandbox| crate::flowlab::trace(sandbox, &code, &nums, target)))
+        .await
+        .map_err(|error| AppError::Configuration(error.to_string()))?
+        .map_err(AppError::Configuration)
+}
+
 /// Check step, Hint or Submit lab from the Learning window.
 #[tauri::command]
 pub async fn flowlab_act(app: AppHandle, id: String, action: String) -> Result<crate::flowlab::LabView, AppError> {

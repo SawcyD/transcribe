@@ -1,10 +1,12 @@
-import { convertToExcalidrawElements, Excalidraw } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, convertToExcalidrawElements, Excalidraw } from "@excalidraw/excalidraw";
 import "@excalidraw/excalidraw/index.css";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { parseMermaidToExcalidraw } from "@excalidraw/mermaid-to-excalidraw";
 import { emit } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { events, isTauri, native } from "../lib/native";
+import { BinarySearchPanel, type Frame, type Mode } from "./BinarySearchPanel";
+import { frameSkeletons, VIZ_PREFIX } from "./vizScene";
 
 const LAST_BOARD_KEY = "voiceflow.whiteboard.last";
 /** Where the single unnamed board lived before boards were saved as files. */
@@ -126,6 +128,16 @@ async function handle(api: ExcalidrawImperativeAPI, action: string, rawArguments
   }
 }
 
+/** A visualizer shape (or its label): redrawn freely, never saved with the board. */
+const isViz = (element: { id: string; customData?: Record<string, unknown> }) => element.customData?.bsviz === true || element.id.startsWith(VIZ_PREFIX);
+
+/** Puts one visualizer frame on the board without touching the learner's own shapes or undo history. */
+function drawViz(api: ExcalidrawImperativeAPI, frame: Frame | null) {
+  const fresh = frame ? convertToExcalidrawElements(frameSkeletons(frame), { regenerateIds: false }).map((element) => ({ ...element, customData: { ...element.customData, bsviz: true } })) : [];
+  const kept = api.getSceneElements().filter((element) => !isViz(element));
+  api.updateScene({ elements: [...kept, ...fresh] as Elements, captureUpdate: CaptureUpdateAction.NEVER });
+}
+
 /**
  * A shared Excalidraw board: you draw by hand, Flow draws through the tools in
  * voice_agent.rs. Boards are saved by name as files (with their pasted
@@ -140,12 +152,15 @@ export function Whiteboard() {
   // False while a board is loading, so the empty canvas isn't saved over it.
   const loaded = useRef(false);
   const saveTimer = useRef<number | undefined>(undefined);
+  // The binary search visualizer, when open, and the options it opened with.
+  const [viz, setViz] = useState<{ mode?: Mode; nums?: number[]; target?: number; key: number } | null>(null);
+  const framed = useRef(false);
 
   const save = useCallback(
     async (name: string) => {
       window.clearTimeout(saveTimer.current);
       if (!api || !loaded.current) return;
-      const elements = api.getSceneElements();
+      const elements = api.getSceneElements().filter((element) => !isViz(element));
       const used = new Set(elements.flatMap((element) => (element.type === "image" && element.fileId ? [element.fileId as string] : [])));
       const files = Object.fromEntries(Object.entries(api.getFiles()).filter(([id]) => used.has(id)));
       await native.saveWhiteboard(name, JSON.stringify({ elements, files })).catch(() => undefined);
@@ -180,6 +195,32 @@ export function Whiteboard() {
     };
   }, [api, board]);
 
+  // "Show binary search" from Flow or the lab view.
+  useEffect(() => {
+    const subscription = events.binarySearchShow((options) => {
+      framed.current = false;
+      setViz({ ...options, key: Date.now() });
+    });
+    return () => void subscription.then((unlisten) => unlisten());
+  }, []);
+
+  const draw = useCallback(
+    (frame: Frame) => {
+      if (!api) return;
+      drawViz(api, frame);
+      if (!framed.current) {
+        framed.current = true;
+        api.scrollToContent(api.getSceneElements().filter(isViz), { fitToContent: true, animate: true });
+      }
+    },
+    [api],
+  );
+  const trace = useCallback((nums: number[], target: number) => native.flowlabTrace(nums, target), []);
+  const closeViz = useCallback(() => {
+    if (api) drawViz(api, null);
+    setViz(null);
+  }, [api]);
+
   // Flow's requests.
   useEffect(() => {
     if (!api) return;
@@ -213,6 +254,16 @@ export function Whiteboard() {
           <div className="whiteboard-boards">
             {naming === null ? (
               <>
+                <button
+                  type="button"
+                  title="Step through binary search, or replay your lab code"
+                  onClick={() => {
+                    framed.current = false;
+                    setViz({ key: Date.now() });
+                  }}
+                >
+                  Binary search
+                </button>
                 <select aria-label="Whiteboard" title="Saved whiteboards" value={board} onChange={(event) => void switchTo(event.target.value)}>
                   {boards.map((name) => (
                     <option key={name}>{name}</option>
@@ -242,6 +293,7 @@ export function Whiteboard() {
           </div>
         )}
       />
+      {viz && <BinarySearchPanel key={viz.key} initial={viz} draw={draw} trace={trace} onClose={closeViz} />}
     </div>
   );
 }

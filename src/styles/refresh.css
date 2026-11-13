@@ -436,6 +436,35 @@ html:has(.agent-dock), html:has(.agent-dock) body, html:has(.agent-dock) #root {
 .whiteboard { position: fixed; inset: 0; }
 /* Saved-board picker in the whiteboard's top-right corner, styled with Excalidraw's own colours. */
 .whiteboard-boards { display: flex; gap: 6px; }
+/* Binary search visualizer: panels over the canvas; the canvas stays drawable between them. */
+.bsviz { position: fixed; inset: 0; z-index: 10; pointer-events: none; font-family: inherit; color: var(--color-on-surface, #1e1e1e); }
+.bsviz > * { pointer-events: auto; }
+.bsviz button, .bsviz input { font: inherit; }
+.bsviz__top { position: absolute; top: 64px; left: 72px; right: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 12px; background: var(--island-bg-color, #fff); border: 1px solid var(--default-border-color, #ddd); border-radius: 12px; box-shadow: var(--shadow-island, 0 1px 4px rgb(0 0 0 / .12)); }
+.bsviz__title { font-size: 16px; }
+.bsviz__tabs { display: flex; gap: 6px; }
+.bsviz__tabs button, .bsviz__bar button { display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; color: inherit; background: transparent; border: 1px solid var(--default-border-color, #ccc); border-radius: 10px; cursor: pointer; }
+.bsviz__tabs button[aria-selected="true"] { background: #e5dbff; border-color: #6741d9; color: #1e1e1e; }
+.bsviz__field { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.bsviz__field input { width: 230px; padding: 5px 8px; color: inherit; background: transparent; border: 1px solid var(--default-border-color, #ccc); border-radius: 8px; }
+.bsviz__field--small input { width: 64px; }
+.bsviz__close { margin-left: auto; display: grid; place-items: center; width: 28px; height: 28px; color: inherit; background: transparent; border: 0; border-radius: 8px; cursor: pointer; }
+.bsviz__problem, .bsviz__differs, .bsviz__note { position: absolute; top: 122px; left: 72px; margin: 0; padding: 6px 12px; border-radius: 10px; font-size: 13px; }
+.bsviz__problem { background: #ffe3e3; color: #c92a2a; }
+.bsviz__differs { background: #fff3bf; color: #5c3c00; }
+.bsviz__note { background: var(--island-bg-color, #fff); }
+.bsviz__trace { position: absolute; top: 160px; right: 16px; width: 260px; max-height: calc(100vh - 260px); overflow-y: auto; padding: 10px; background: var(--island-bg-color, #fff); border: 1px solid var(--default-border-color, #ddd); border-radius: 12px; }
+.bsviz__trace h3 { display: inline-block; margin: 0 0 8px; padding: 2px 10px; font-size: 14px; background: #e5dbff; color: #1e1e1e; border-radius: 8px; }
+.bsviz__trace ol { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.bsviz__trace li button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; text-align: left; color: inherit; background: transparent; border: 1px solid var(--default-border-color, #ccc); border-radius: 10px; cursor: pointer; }
+.bsviz__trace li.bsviz__current button { border-color: #6741d9; background: #f3f0ff; color: #1e1e1e; }
+.bsviz__trace li.bsviz__diverged button { border-color: #f08c00; }
+.bsviz__badge { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 6px; font-size: 12px; background: #e5dbff; color: #1e1e1e; border-radius: 999px; }
+.bsviz__badge--wide { padding: 4px 12px; height: auto; }
+.bsviz__bar { position: absolute; left: 72px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 12px; background: var(--island-bg-color, #fff); border: 1px solid var(--default-border-color, #ddd); border-radius: 12px; }
+.bsviz__bar input[type="range"] { flex: 1 1 120px; accent-color: #6741d9; }
+.bsviz__bar .bsviz__play { background: #6741d9; color: #fff; border-color: #6741d9; }
+.bsviz__bar button:disabled { opacity: .45; cursor: default; }
 .whiteboard-boards select, .whiteboard-boards input, .whiteboard-boards button { height: 36px; padding: 0 10px; color: var(--text-primary-color); font: inherit; font-size: 13px; background: var(--island-bg-color); border: 1px solid var(--default-border-color); border-radius: 8px; }
 .whiteboard-boards select { max-width: 180px; }
 .whiteboard-boards input { width: 200px; }

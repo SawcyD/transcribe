@@ -357,6 +357,7 @@ pub fn run() {
             commands::flowlab_start,
             commands::flowlab_view,
             commands::flowlab_act,
+            commands::flowlab_trace,
             commands::open_data_folder,
             commands::diagnostic_report,
             commands::clear_history,

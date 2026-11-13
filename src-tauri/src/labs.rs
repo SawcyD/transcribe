@@ -298,7 +298,8 @@ print("ok")
 /// no starting programs, no network, no native code, no writing or deleting
 /// files. Reading (imports, source) is allowed. Labs are plain logic, so
 /// nothing legitimate needs these.
-const GUARDED_UNITTEST: &str = r#"
+/// The audit-hook guard every lab run starts with (inside the sandbox too).
+pub(crate) const GUARD: &str = r#"
 import json, os, sys
 WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 BLOCKED_IMPORTS = frozenset({"ctypes", "_ctypes", "subprocess", "_posixsubprocess", "socket", "_socket", "winreg", "_winapi", "msvcrt", "multiprocessing", "_multiprocessing", "gc", "webbrowser", "urllib", "http", "ftplib", "smtplib", "asyncio", "_overlapped", "select", "ssl", "_ssl"})
@@ -313,6 +314,10 @@ def guard(event, args):
     if blocked:
         raise RuntimeError(f"{event} is blocked in a lab: labs are plain Python logic")
 sys.addaudithook(guard)
+"#;
+
+/// Runs unittest after the guard and reports through `FLOW-RESULT`.
+const UNITTEST_RUNNER: &str = r#"
 import unittest
 class Recorder(unittest.TextTestResult):
     # unittest empties its suites as tests finish, so passes are noted here.
@@ -456,7 +461,7 @@ pub fn ast_check(python: &[String], lab: &NewLab) -> Result<(), String> {
 /// Runs every `test_*.py` among `files` with unittest, in the sandbox
 /// (with the audit-hook guard inside it too), time-limited.
 pub fn run_unittest(sandbox: &crate::sandbox::Sandbox, files: &[(String, Vec<u8>)], limit: std::time::Duration) -> LabRun {
-    match sandbox.run_python(files, GUARDED_UNITTEST, limit) {
+    match sandbox.run_python(files, &format!("{GUARD}{UNITTEST_RUNNER}"), limit) {
         Ok(crate::sandbox::Ran { stdout, stderr, timed_out, .. }) => {
             // unittest reports on stderr; anything the code printed is on stdout.
             let (passed, total, failing, tests) = if timed_out { None } else { parse_result(&stderr) }.unwrap_or_default();

@@ -104,6 +104,13 @@ export interface LearningQuiz {
 export interface LabRun { at: string; graded: boolean; passed: number; total: number; timedOut: boolean; output: string; failing?: string[] }
 export interface Lab { id: string; title: string; story: string; task: string; folder: string; files: string[]; created: string; runs: LabRun[]; builtin?: string }
 
+/** My Code Replay: low/high/mid each time the learner's code set mid (flowlab.rs `Trace`). */
+export interface FlowLabTrace {
+  states: { low: number; high: number; mid: number }[];
+  result: number | null;
+  error: string | null;
+}
+
 /** The built-in binary search lab as the lab view and VS Code show it (see flowlab.rs). */
 export interface FlowLabView {
   id: string;
@@ -307,6 +314,7 @@ export const native = {
   flowlabStart: () => call<FlowLabView>("flowlab_start"),
   flowlabView: (id: string) => call<FlowLabView>("flowlab_view", { id }),
   flowlabAct: (id: string, action: "check" | "hint" | "submit") => call<FlowLabView>("flowlab_act", { id, action }),
+  flowlabTrace: (nums: number[], target: number) => call<FlowLabTrace>("flowlab_trace", { nums, target }),
   /** Opens the whiteboard on the binary search visualizer. */
   showBinarySearch: async (options: { mode?: "worked" | "replay"; nums?: number[]; target?: number } = {}) => {
     await call<void>("show_whiteboard");
@@ -397,6 +405,8 @@ export const events = {
     isTauri() ? listen("notes-changed", () => handler()) : Promise.resolve(() => undefined),
   jobsChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("jobs-changed", () => handler()) : Promise.resolve(() => undefined),
+  binarySearchShow: (handler: (options: { mode?: "worked" | "replay"; nums?: number[]; target?: number }) => void): Promise<UnlistenFn> =>
+    isTauri() ? listen<{ mode?: "worked" | "replay"; nums?: number[]; target?: number }>("binary-search-show", ({ payload }) => handler(payload ?? {})) : Promise.resolve(() => undefined),
   learningChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("learning-changed", () => handler()) : Promise.resolve(() => undefined),
   toastShow: (handler: (toast: ToastMessage) => void): Promise<UnlistenFn> =>

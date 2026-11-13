@@ -363,6 +363,122 @@ pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<Lab
     Ok(view(&updated))
 }
 
+/// One pass of the learner's loop, at the moment mid was set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceStep {
+    pub low: i64,
+    pub high: i64,
+    pub mid: i64,
+}
+
+/// A replay of the learner's own binary_search, or why there isn't one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Trace {
+    pub states: Vec<TraceStep>,
+    pub result: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// Recorded passes before a replay counts as an endless loop.
+const TRACE_LIMIT: usize = 64;
+
+/// Starts tracing (before the guard, which then forbids changing it), runs
+/// the learner's binary_search once, and reports `FLOW-TRACE {json}`. A pass
+/// is recorded on the line after any assignment to `mid`.
+const TRACER: &str = r#"
+import ast, json, os, sys, traceback
+LIMIT = __LIMIT__
+NUMS = __NUMS__
+TARGET = __TARGET__
+report = {"states": [], "result": None, "error": None}
+def done():
+    sys.__stderr__.write("\nFLOW-TRACE " + json.dumps(report, default=str) + "\n")
+    sys.__stderr__.flush()
+    os._exit(0)
+mid_lines = set()
+try:
+    with open("search.py", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), "search.py")
+    for node in ast.walk(tree):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else []
+        if any(isinstance(name, ast.Name) and name.id == "mid" for target in targets for name in ast.walk(target)):
+            mid_lines.add(node.lineno)
+except SyntaxError as error:
+    report["error"] = f"search.py has a SyntaxError on line {error.lineno}: {error.msg}"
+    done()
+LOOP = "your loop never ended: low and high stopped getting closer"
+recording = [True]
+previous = {}
+def local(frame, event, arg):
+    if recording[0] and event in ("line", "return") and previous.get(id(frame)) in mid_lines:
+        values = frame.f_locals
+        if all(name in values for name in ("low", "high", "mid")):
+            report["states"].append({"low": values["low"], "high": values["high"], "mid": values["mid"]})
+            if len(report["states"]) >= LIMIT:
+                # Report from here: an exception in a tracer would make Python
+                # switch tracing off, which the guard forbids.
+                report["error"] = LOOP
+                done()
+    previous[id(frame)] = frame.f_lineno
+    return local
+def tracer(frame, event, arg):
+    if event == "call" and frame.f_code.co_name == "binary_search" and frame.f_code.co_filename.endswith("search.py"):
+        return local
+    return None
+sys.settrace(tracer)
+"#;
+
+const TRACE_RUN: &str = r#"
+try:
+    import search
+    function = vars(search).get("binary_search")
+    if function is None:
+        report["error"] = "search.py has no binary_search function"
+    else:
+        report["result"] = function(list(NUMS), TARGET)
+except Exception as error:
+    lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename.endswith("search.py")]
+    where = f" on line {lines[-1]}" if lines else ""
+    report["error"] = f"binary_search raised {type(error).__name__}{where}: {error}"
+recording[0] = False
+if report["error"] is None and not report["states"]:
+    report["error"] = "I couldn't find variables named low, high and mid in binary_search, so there's nothing to replay"
+done()
+"#;
+
+/// Replays the learner's `search.py` on `nums`/`target` in the sandbox.
+pub fn trace(sandbox: &crate::sandbox::Sandbox, search_py: &str, nums: &[i64], target: i64) -> Trace {
+    let failed = |error: String| Trace { error: Some(error), ..Trace::default() };
+    if nums.is_empty() || nums.len() > 16 {
+        return failed("Use 1 to 16 numbers.".into());
+    }
+    if nums.windows(2).any(|pair| pair[0] > pair[1]) {
+        return failed("Binary search needs a sorted list.".into());
+    }
+    let numbers = serde_json::to_string(nums).unwrap_or_default();
+    let tracer = TRACER.replace("__LIMIT__", &TRACE_LIMIT.to_string()).replace("__NUMS__", &numbers).replace("__TARGET__", &target.to_string());
+    let entry = format!("{tracer}{}{TRACE_RUN}", crate::labs::GUARD);
+    let ran = sandbox.run_python(&[("search.py".to_owned(), search_py.as_bytes().to_vec())], &entry, std::time::Duration::from_secs(10));
+    match ran {
+        Err(problem) => failed(problem),
+        Ok(ran) if ran.timed_out => failed("your loop never ended (the replay was stopped after 10 seconds)".into()),
+        Ok(ran) => match ran.stderr.lines().rev().find_map(|line| line.strip_prefix("FLOW-TRACE ")).and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok()) {
+            None => failed(format!("your code didn't run: {}", ran.stderr.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no output"))),
+            Some(report) => {
+                // Only whole-number states replay; anything else counts as no usable trace.
+                let states: Option<Vec<TraceStep>> = report["states"].as_array().map(|states| states.iter().filter_map(|state| serde_json::from_value(state.clone()).ok()).collect());
+                let states = states.unwrap_or_default();
+                let mut error = report["error"].as_str().map(|text| text.chars().take(300).collect::<String>());
+                if error.is_none() && states.len() != report["states"].as_array().map_or(0, Vec::len) {
+                    error = Some("low, high and mid must be whole numbers to replay".into());
+                }
+                Trace { states, result: report["result"].as_i64(), error }
+            }
+        },
+    }
+}
+
 /// The newest built-in lab, if one was started.
 pub fn open_builtin(learning: &crate::learning::Learning) -> Option<Lab> {
     learning.topics.iter().flat_map(|topic| &topic.steps).flat_map(|step| &step.labs).filter(|lab| lab.builtin == BUILTIN).max_by(|a, b| a.created.cmp(&b.created)).cloned()
@@ -533,6 +649,47 @@ mod tests {
         let submitted = submission(content, &only_hidden, "t");
         assert_eq!(submitted.improvement, content.hidden_improvement);
         assert!(!format!("{submitted:?}").contains("single_found"), "hidden names never come out");
+    }
+
+    const NUMS: [i64; 7] = [2, 5, 8, 12, 16, 23, 38];
+    const BUGGY: &str = "def binary_search(nums, target):\n    low, high = 0, len(nums) - 1\n    while low <= high:\n        mid = (low + high) // 2\n        if nums[mid] == target:\n            return mid\n        if nums[mid] < target:\n            low = mid\n        else:\n            high = mid - 1\n    return -1\n";
+
+    fn states(trace: &Trace) -> Vec<(i64, i64, i64)> {
+        trace.states.iter().map(|step| (step.low, step.high, step.mid)).collect()
+    }
+
+    #[test]
+    fn replay_traces_the_learners_own_code() {
+        let Some(sandbox) = crate::sandbox::test_shared() else {
+            eprintln!("skipped: no sandbox");
+            return;
+        };
+        let found = trace(sandbox, SOLUTION, &NUMS, 23);
+        assert_eq!((states(&found), found.result, found.error.clone()), (vec![(0, 6, 3), (4, 6, 5)], Some(5), None), "{found:?}");
+        let missing = trace(sandbox, SOLUTION, &NUMS, 40);
+        assert_eq!((states(&missing), missing.result), (vec![(0, 6, 3), (4, 6, 5), (6, 6, 6)], Some(-1)), "{missing:?}");
+        // low = mid instead of mid + 1: step 2 starts from 3, not 4, then still finds 23.
+        let buggy = trace(sandbox, BUGGY, &NUMS, 23);
+        assert_eq!(states(&buggy)[1], (3, 6, 4), "{buggy:?}");
+        assert_eq!(buggy.result, Some(5));
+        // ...and searching for 40, low gets stuck and the loop never ends.
+        let stuck = trace(sandbox, BUGGY, &NUMS, 40);
+        assert!(stuck.error.as_deref().unwrap_or_default().contains("never ended"), "{stuck:?}");
+        assert!(stuck.states.len() > 3 && stuck.states.len() <= 64);
+    }
+
+    #[test]
+    fn replay_says_clearly_when_there_is_no_usable_trace() {
+        let Some(sandbox) = crate::sandbox::test_shared() else {
+            eprintln!("skipped: no sandbox");
+            return;
+        };
+        let error = |code: &str| trace(sandbox, code, &NUMS, 23).error.unwrap_or_default();
+        assert!(error(STARTER).contains("low, high and mid"), "{}", error(STARTER));
+        assert!(error("def search(nums, target):\n    return -1\n").contains("no binary_search function"));
+        assert!(error("def binary_search(nums, target):\n    low, high = 0, len(nums)\n    mid = nums[99]\n").contains("IndexError"));
+        assert!(error("def binary_search(nums, target)\n    pass\n").contains("SyntaxError"));
+        assert!(trace(sandbox, SOLUTION, &[3, 1], 1).error.unwrap_or_default().contains("sorted"));
     }
 
     #[test]
