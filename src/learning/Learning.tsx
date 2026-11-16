@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Check, ExternalLink, X } from "lucide-react";
+import { ArrowRight, Check, ExternalLink, PenLine, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { FlowLab } from "./FlowLab";
+import { FlowLab, type FlowLabActions } from "./FlowLab";
 import { events, isTauri, native, type LabRun, type LearningAttempt, type LearningQuiz, type LearningStep, type LearningStore, type ScenarioKind } from "../lib/native";
 
 /** Same rubric and pass mark as learning.rs. */
@@ -38,6 +38,18 @@ function status(step: LearningStep): "not started" | "practising" | "passed" {
   return score === null ? "not started" : score >= PASS_PERCENT ? "passed" : "practising";
 }
 
+export type Stage = "lesson" | "quiz" | "practice";
+const STAGES: Stage[] = ["lesson", "quiz", "practice"];
+const STAGE_NAMES: Record<Stage, string> = { lesson: "Lesson", quiz: "Quiz", practice: "Practice" };
+
+/** Where a step stands, or null once passed. Same rule as learning.rs `stage`. */
+function stageOf(step: LearningStep): Stage | null {
+  if (status(step) === "passed") return null;
+  if (step.attempts.length || step.labs?.length) return "practice";
+  if (step.quiz) return step.quiz.questions.every((question) => question.chosen !== null) && step.quiz.explain.points !== null ? "practice" : "quiz";
+  return step.lesson?.points.length ? "quiz" : "lesson";
+}
+
 const LETTERS = ["A", "B", "C", "D"];
 
 function rightCount(quiz: LearningQuiz): number {
@@ -51,6 +63,13 @@ export interface LearningActions {
   explain: (topic: string, step: number, answer: string) => Promise<boolean>;
   image: (url: string) => Promise<string>;
   openLab: (topic: string, step: number) => Promise<void>;
+  /** Shows a step in the window. */
+  focus: (topic: string, step: number) => Promise<void>;
+  /** Asks Flow for a stage of a step. Resolves true when Flow heard it in a live call. */
+  next: (topic: string, step: number, stage: Stage) => Promise<boolean>;
+  startBinarySearch: () => Promise<unknown>;
+  /** Opens a saved whiteboard board. */
+  openBoard: (name: string) => Promise<void>;
 }
 
 const nativeActions: LearningActions = {
@@ -58,6 +77,10 @@ const nativeActions: LearningActions = {
   explain: native.learningExplain,
   image: native.learningImage,
   openLab: native.learningOpenLab,
+  focus: native.learningFocus,
+  next: native.learningContinue,
+  startBinarySearch: native.flowlabStart,
+  openBoard: native.openWhiteboardBoard,
 };
 
 /** A lesson picture, fetched as a data URL (the window can't load web images). */
@@ -159,39 +182,6 @@ function QuizPanel({ topic, step, quiz, actions }: { topic: string; step: number
   );
 }
 
-function LabCard({ topic, step, lab, actions }: { topic: string; step: number; lab: NonNullable<LearningStep["labs"]>[number]; actions: LearningActions }) {
-  const last = lab.runs[lab.runs.length - 1];
-  const failing = last?.failing ?? [];
-  return (
-    <section className="learning__card" aria-label="Lab">
-      <h2>Lab · step {step}</h2>
-      <p className="learning__brief">
-        <strong>{lab.title}</strong>
-      </p>
-      <p className="learning__rubric">{lab.story}</p>
-      <p className="learning__rubric">Task: {lab.task}</p>
-      <div className="learning__lab-actions">
-        <button type="button" className="learning__send" onClick={() => void actions.openLab(topic, step).catch(() => undefined)}>
-          Open in VS Code
-        </button>
-        <span className="learning__path" title={lab.folder}>
-          {lab.folder.split(/[\\/]/).pop()}
-        </span>
-      </div>
-      {last && (
-        <p className="learning__feedback">
-          {last.timedOut
-            ? "Last run stopped: a loop never ended."
-            : last.graded
-              ? `Graded ${last.passed}/${last.total} (${runPercent(last)}%)`
-              : `Visible tests ${last.passed}/${last.total}`}
-          {failing.length > 0 && ` · failing: ${failing.join(", ")}`}
-        </p>
-      )}
-    </section>
-  );
-}
-
 /** The learning store, kept live as Flow changes it. */
 function useLearning(): LearningStore | null {
   const [store, setStore] = useState<LearningStore | null>(null);
@@ -204,15 +194,94 @@ function useLearning(): LearningStore | null {
   return store;
 }
 
-/** The topic's roadmap, the open scenario and the latest grade. Flow drives it by voice. */
-export function LearningView({ store, actions = nativeActions }: { store: LearningStore; actions?: LearningActions }) {
-  const [open, setOpen] = useState<number | null>(null);
+const BINARY_SEARCH = "binary search";
+
+/** What the Next up card says and does for a step. */
+function upNext(step: LearningStep, stage: Stage, scenario: boolean): { line: string; button: string; how: "ask" | "show" | "lab" } {
+  if (scenario) return { line: "A scenario is open on this step.", button: "Resume with Flow", how: "ask" };
+  if (stage === "lesson") return { line: `Lesson: Flow teaches it from ${step.sourceTitle}.`, button: "Start lesson", how: "ask" };
+  if (stage === "quiz") {
+    if (!step.quiz) return { line: "Quiz: a few questions on the lesson.", button: "Start quiz", how: "ask" };
+    const left = step.quiz.questions.filter((question) => question.chosen === null).length;
+    return { line: left ? `Quiz: ${left} question${left === 1 ? "" : "s"} left.` : "Quiz: explain it in your own words.", button: "Go to quiz", how: "show" };
+  }
+  const lab = step.labs?.[step.labs.length - 1];
+  if (lab) return { line: `Lab: ${lab.title}`, button: "Open lab", how: "lab" };
+  return { line: "Prove it: a scenario with Flow, graded on a rubric.", button: "Practise", how: "ask" };
+}
+
+/** A stage with nothing in it yet, and the button that asks Flow for it. */
+function Empty({ label, line, button, onClick }: { label: string; line: string; button: string; onClick: () => void }) {
+  return (
+    <section className="learning__card learning__empty" aria-label={label}>
+      <p className="learning__rubric">{line}</p>
+      <button type="button" className="flowlab__button" onClick={onClick}>
+        {button}
+      </button>
+    </section>
+  );
+}
+
+/**
+ * One topic as a path: what's next, the roadmap, and the shown step's lesson,
+ * quiz and practice one at a time. Flow drives it by voice; the buttons ask
+ * Flow for the same things.
+ */
+export function LearningView({ store, actions = nativeActions, labActions }: { store: LearningStore; actions?: LearningActions; labActions?: FlowLabActions }) {
   const topic = store.topics.find((saved) => saved.id === store.active) ?? null;
+  const [picked, setPicked] = useState<number | null>(null);
+  const [tab, setTab] = useState<Stage | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const passed = topic?.steps.filter((step) => status(step) === "passed").length ?? 0;
-  const latest = topic?.steps
-    .flatMap((step, index) => step.attempts.map((attempt) => ({ attempt, step: index + 1 })))
-    .sort((a, b) => b.attempt.at.localeCompare(a.attempt.at))[0];
-  const focus = topic?.focus ? topic.steps[topic.focus - 1] : undefined;
+
+  // The one next thing: an open scenario, else the first step not passed.
+  const scenarioStep = topic?.scenario?.step ?? 0;
+  const next = topic ? scenarioStep || topic.steps.findIndex((step) => stageOf(step) !== null) + 1 : 0;
+  const nextStep = topic?.steps[next - 1];
+  const nextStage: Stage = nextStep && !scenarioStep ? (stageOf(nextStep) ?? "practice") : "practice";
+
+  // The step shown: the one clicked, else where Flow is, else what's next.
+  const shown = picked ?? (scenarioStep || topic?.focus || next || 0);
+  const step = topic?.steps[shown - 1];
+  const stage: Stage = step ? (stageOf(step) ?? "practice") : "practice";
+  const view = tab ?? (shown === scenarioStep ? "practice" : stage);
+
+  // Follow Flow when it moves on; a click only holds until then.
+  useEffect(() => {
+    setPicked(null);
+    setTab(null);
+    setNote(null);
+  }, [topic?.id, topic?.focus, scenarioStep]);
+  useEffect(() => setTab(null), [shown, stage]);
+
+  const show = (index: number, at: Stage | null = null) => {
+    if (!topic) return;
+    setPicked(index);
+    setTab(at);
+    void actions.focus(topic.id, index).catch(() => undefined);
+  };
+  const ask = (index: number, at: Stage) => {
+    if (!topic) return;
+    setPicked(index);
+    setTab(at);
+    actions
+      .next(topic.id, index, at)
+      .then((heard) => setNote(heard ? "Asked Flow." : "Flow isn't in a call. Say “Hey Flow, let's keep learning” and it picks up here."))
+      .catch((cause: unknown) => setNote(String(cause instanceof Error ? cause.message : cause)));
+  };
+
+  const up = nextStep ? upNext(nextStep, nextStage, scenarioStep === next) : null;
+  const lab = step?.labs?.length ? step.labs[step.labs.length - 1] : null;
+  const latest = step?.attempts.slice().sort((a, b) => b.at.localeCompare(a.at))[0];
+  const scenario = topic?.scenario && topic.scenario.step === shown ? topic.scenario : null;
+  const hasBuiltin = store.topics.some((saved) => saved.steps.some((item) => item.labs?.some((made) => made.builtin === "binary-search")));
+  const onBinarySearch = Boolean(step?.title.toLowerCase().includes(BINARY_SEARCH));
+  const tabBadge = (item: LearningStep, at: Stage): string => {
+    if (at === "lesson") return item.lesson?.points.length ? " ✓" : "";
+    if (at === "quiz") return item.quiz ? ` ${rightCount(item.quiz)}/${item.quiz.questions.length}` : "";
+    const score = [best(item), labBest(item)].filter((value): value is number => value !== null);
+    return score.length ? ` ${Math.max(...score)}%` : "";
+  };
 
   return (
     <div className="notes learning">
@@ -237,101 +306,176 @@ export function LearningView({ store, actions = nativeActions }: { store: Learni
       </header>
       <div className="learning__body">
         {store.topics.length === 0 && <p className="jobs__empty">Say “Hey Flow, activate learning mode” and name something to learn, like help desk or data structures.</p>}
-        <button type="button" className="flowlab__button flowlab__start" onClick={() => void native.flowlabStart().catch(() => undefined)}>
-          Start the binary search lab
-        </button>
         {store.topics.length > 0 && !topic && <p className="jobs__empty">Pick a topic, or ask Flow to open one.</p>}
         {topic && (
           <>
             {topic.goal && <p className="learning__goal">{topic.goal}</p>}
+            {topic.steps.length > 0 && (
+              <section className="learning__card learning__next" aria-label="Next up">
+                {up && nextStep ? (
+                  <>
+                    <h2>
+                      Next up · step {next} of {topic.steps.length}
+                    </h2>
+                    <p className="learning__brief">
+                      <strong>{nextStep.title}</strong>
+                    </p>
+                    <p className="learning__rubric">{up.line}</p>
+                    <button
+                      type="button"
+                      className="learning__send learning__go"
+                      onClick={() => {
+                        if (up.how === "ask") ask(next, nextStage);
+                        else show(next, nextStage);
+                        if (up.how === "lab") void actions.openLab(topic.id, next).catch(() => undefined);
+                      }}
+                    >
+                      {up.button} <ArrowRight size={13} aria-hidden />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <h2>Roadmap done</h2>
+                    <p className="learning__rubric">Every step is passed. Ask Flow for a harder scenario on any step, or start a new topic.</p>
+                  </>
+                )}
+                {note && (
+                  <p className="learning__rubric learning__note" role="status">
+                    {note}
+                  </p>
+                )}
+              </section>
+            )}
             <ol className="jobs__list learning__steps" aria-label="Roadmap">
-              {topic.steps.map((step, index) => {
-                const score = best(step);
-                const state = status(step);
+              {topic.steps.map((item, index) => {
+                const score = best(item);
+                const state = status(item);
+                const current = shown === index + 1;
                 return (
-                  <li key={`${index}-${step.title}`} className={`learning__step learning__step--${state.replace(" ", "-")}`} data-status={state}>
-                    <button type="button" className="learning__row" aria-expanded={open === index} onClick={() => setOpen(open === index ? null : index)}>
+                  <li key={`${index}-${item.title}`} className={`learning__step learning__step--${state.replace(" ", "-")}`} data-status={state} data-shown={current || undefined}>
+                    <button type="button" className="learning__row" aria-expanded={current} onClick={() => show(index + 1)}>
                       <span className="jobs__tick" aria-hidden>
                         {state === "passed" ? <Check size={13} /> : index + 1}
                       </span>
-                      <span className="learning__title">{step.title}</span>
-                      {step.lesson?.points.length ? <span className="learning__badge">Lesson ✓</span> : null}
-                      {step.quiz && (
+                      <span className="learning__title">{item.title}</span>
+                      {item.lesson?.points.length ? <span className="learning__badge">Lesson ✓</span> : null}
+                      {item.quiz && (
                         <span className="learning__badge">
-                          Quiz {rightCount(step.quiz)}/{step.quiz.questions.length}
+                          Quiz {rightCount(item.quiz)}/{item.quiz.questions.length}
                         </span>
                       )}
-                      {labBest(step) !== null && <span className="learning__badge">Lab {labBest(step)}%</span>}
+                      {labBest(item) !== null && <span className="learning__badge">Lab {labBest(item)}%</span>}
                       {score !== null && <span className="learning__score">{score}%</span>}
                     </button>
-                    {open === index && <p className="learning__summary">{step.summary}</p>}
-                    <button type="button" className="learning__source" aria-label={`Open source: ${step.sourceTitle}`} title={step.sourceUrl} onClick={() => void native.openLearningSource(step.sourceUrl)}>
-                      <ExternalLink size={11} /> {step.sourceTitle}
+                    {current && <p className="learning__summary">{item.summary}</p>}
+                    <button type="button" className="learning__source" aria-label={`Open source: ${item.sourceTitle}`} title={item.sourceUrl} onClick={() => void native.openLearningSource(item.sourceUrl)}>
+                      <ExternalLink size={11} /> {item.sourceTitle}
                     </button>
                   </li>
                 );
               })}
             </ol>
-            {focus?.lesson && (
-              <section className="learning__card" aria-label="Lesson">
-                <h2>
-                  Lesson · step {topic.focus}: {focus.title}
-                </h2>
-                {focus.lesson.fromSource ? (
-                  <button type="button" className="learning__source learning__based" title={focus.sourceUrl} onClick={() => void native.openLearningSource(focus.sourceUrl)}>
-                    <ExternalLink size={11} /> Based on: {focus.sourceTitle}
-                  </button>
-                ) : (
-                  <p className="learning__rubric">{OWN_KNOWLEDGE}</p>
-                )}
-                {focus.lesson.points.length > 0 ? (
-                  <ul className="learning__points-list">
-                    {focus.lesson.points.map((point) => (
-                      <li key={point}>{point}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="learning__rubric">Flow is reading the page…</p>
-                )}
-                {focus.lesson.images.map((url) => (
-                  <LessonImage key={url} url={url} load={actions.image} />
-                ))}
-              </section>
-            )}
-            {focus?.quiz && <QuizPanel key={`${topic.id}-${topic.focus}-${focus.quiz.created}`} topic={topic.id} step={topic.focus ?? 0} quiz={focus.quiz} actions={actions} />}
-            {focus?.labs?.length ? (
-              focus.labs[focus.labs.length - 1].builtin === "binary-search" ? (
-                <FlowLab id={focus.labs[focus.labs.length - 1].id} topic={topic.id} step={topic.focus ?? 0} />
-              ) : (
-                <LabCard topic={topic.id} step={topic.focus ?? 0} lab={focus.labs[focus.labs.length - 1]} actions={actions} />
-              )
-            ) : null}
-            {topic.scenario && (
-              <section className="learning__card" aria-label="Scenario">
-                <h2>Scenario · step {topic.scenario.step}</h2>
-                <p className="learning__brief">{topic.scenario.brief}</p>
-                <p className="learning__rubric">Graded on: {RUBRIC[topic.scenario.kind].join(" · ")}</p>
-              </section>
-            )}
-            {latest && (
-              <section className="learning__card" aria-label="Last grade">
-                <h2>
-                  Last grade · step {latest.step} · {percent(latest.attempt)}%
-                </h2>
-                <dl className="learning__scores">
-                  {latest.attempt.scores.map((score) => (
-                    <div key={score.criterion}>
-                      <dt>
-                        {score.criterion} <span className="learning__points">{score.points}/3</span>
-                      </dt>
-                      <dd>{score.note}</dd>
-                    </div>
+            {step && (
+              <>
+                <div className="learning__tabs" role="tablist" aria-label={`Step ${shown}: ${step.title}`}>
+                  {STAGES.map((at) => (
+                    <button key={at} type="button" role="tab" aria-selected={view === at} data-current={stageOf(step) === at || undefined} onClick={() => setTab(at)}>
+                      {STAGE_NAMES[at]}
+                      {tabBadge(step, at)}
+                    </button>
                   ))}
-                </dl>
-                {latest.attempt.feedback && <p className="learning__feedback">{latest.attempt.feedback}</p>}
-              </section>
+                </div>
+                {view === "lesson" &&
+                  (step.lesson ? (
+                    <section className="learning__card" aria-label="Lesson">
+                      <h2>
+                        Lesson · step {shown}: {step.title}
+                      </h2>
+                      {step.lesson.fromSource ? (
+                        <button type="button" className="learning__source learning__based" title={step.sourceUrl} onClick={() => void native.openLearningSource(step.sourceUrl)}>
+                          <ExternalLink size={11} /> Based on: {step.sourceTitle}
+                        </button>
+                      ) : (
+                        <p className="learning__rubric">{OWN_KNOWLEDGE}</p>
+                      )}
+                      {step.lesson.points.length > 0 ? (
+                        <ul className="learning__points-list">
+                          {step.lesson.points.map((point) => (
+                            <li key={point}>{point}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="learning__rubric">Flow is reading the page…</p>
+                      )}
+                      {step.lesson.images.map((url) => (
+                        <LessonImage key={url} url={url} load={actions.image} />
+                      ))}
+                      {step.lesson.board && (
+                        <button type="button" className="flowlab__button learning__go" onClick={() => void actions.openBoard(step.lesson!.board!).catch(() => undefined)}>
+                          <PenLine size={13} aria-hidden /> Open on whiteboard
+                        </button>
+                      )}
+                      {step.lesson.points.length > 0 && !step.quiz && (
+                        <button type="button" className="learning__send learning__go" onClick={() => ask(shown, "quiz")}>
+                          Start quiz <ArrowRight size={13} aria-hidden />
+                        </button>
+                      )}
+                    </section>
+                  ) : (
+                    <Empty label="Lesson" line="No lesson on this step yet. Flow teaches it from the step's source page." button="Start lesson" onClick={() => ask(shown, "lesson")} />
+                  ))}
+                {view === "quiz" &&
+                  (step.quiz ? (
+                    <QuizPanel key={`${topic.id}-${shown}-${step.quiz.created}`} topic={topic.id} step={shown} quiz={step.quiz} actions={actions} />
+                  ) : (
+                    <Empty label="Quiz" line="No quiz on this step yet. Flow writes one from the lesson." button="Start quiz" onClick={() => ask(shown, "quiz")} />
+                  ))}
+                {view === "practice" && (
+                  <>
+                    {lab && <FlowLab key={lab.id} id={lab.id} topic={topic.id} step={shown} story={lab.story} visualizer={lab.builtin === "binary-search"} actions={labActions} />}
+                    {scenario && (
+                      <section className="learning__card" aria-label="Scenario">
+                        <h2>Scenario · step {scenario.step}</h2>
+                        <p className="learning__brief">{scenario.brief}</p>
+                        <p className="learning__rubric">Graded on: {RUBRIC[scenario.kind].join(" · ")}</p>
+                      </section>
+                    )}
+                    {latest && (
+                      <section className="learning__card" aria-label="Last grade">
+                        <h2>
+                          Last grade · step {shown} · {percent(latest)}%
+                        </h2>
+                        <dl className="learning__scores">
+                          {latest.scores.map((score) => (
+                            <div key={score.criterion}>
+                              <dt>
+                                {score.criterion} <span className="learning__points">{score.points}/3</span>
+                              </dt>
+                              <dd>{score.note}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                        {latest.feedback && <p className="learning__feedback">{latest.feedback}</p>}
+                      </section>
+                    )}
+                    {!scenario && (
+                      <Empty
+                        label="Practise"
+                        line={latest ? "Go again with a new scenario; your best score counts." : lab ? "Or prove it out loud: Flow plays a scenario and grades it." :"Nothing practised here yet. Flow plays a scenario and grades it on a fixed rubric."}
+                        button={latest ? "Try another scenario" : "Practise with Flow"}
+                        onClick={() => ask(shown, "practice")}
+                      />
+                    )}
+                  </>
+                )}
+              </>
             )}
           </>
+        )}
+        {!hasBuiltin && (
+          <button type="button" className="learning__link" onClick={() => void actions.startBinarySearch().catch(() => undefined)}>
+            {onBinarySearch ? "Start the binary search lab" : "Try the built-in binary search lab"}
+          </button>
         )}
       </div>
     </div>

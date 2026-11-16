@@ -21,6 +21,21 @@ pub struct Lesson {
     pub points: Vec<String>,
     pub images: Vec<String>,
     pub candidates: Vec<String>,
+    /// The whiteboard board this step was taught on, if any.
+    pub board: Option<String>,
+}
+
+/// Saves a whiteboard lesson's board on the active topic's focused step, when
+/// that step has a lesson. Ok(false) when there is nowhere to put it.
+pub fn set_board(learning: &mut Learning, name: &str) -> Result<bool, String> {
+    let active = learning.active.clone();
+    let lesson = learning
+        .topics
+        .iter_mut()
+        .find(|topic| topic.id == active)
+        .and_then(|topic| topic.focus.checked_sub(1).and_then(|step| topic.steps.get_mut(step)))
+        .and_then(|step| step.lesson.as_mut());
+    Ok(lesson.map(|lesson| lesson.board = Some(name.to_owned())).is_some())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -302,7 +317,7 @@ pub fn badges(step: &crate::learning::Step) -> String {
 }
 
 /// What Flow knows about lessons and quizzes, for its prompt.
-pub const PROMPT: &str = "Each roadmap step goes lesson, quiz, then scenario, unless the user wants to skip ahead. For the lesson, call start_lesson with the step: it reads the step's source page. Teach from that page in 3 to 6 short spoken points and put them in the window with show_lesson, with up to 2 helpful pictures from the page's list. If the page couldn't be read, say plainly you're teaching from what you know. For the quiz, call show_quiz with 3 to 5 multiple-choice questions drawn from the page (4 options each, answer A to D) and one explain-in-your-own-words question; to skip straight to a quiz, call start_lesson first and skip show_lesson. Read one question at a time with its options, and say they can click or answer out loud. When the user says an answer, call answer_quiz and react briefly; if they got it wrong, explain why in a sentence. A message like \"I picked B for question 2 in the window\" is already recorded: just react, don't call answer_quiz. Ask the explain question last, then call grade_explanation with an honest 0 to 3 and a short note; if they typed it in the window, grade what they typed. Then offer the scenario.";
+pub const PROMPT: &str = "Each roadmap step goes lesson, quiz, then scenario, unless the user wants to skip ahead. For the lesson, call start_lesson with the step: it reads the step's source page. Teach from that page in 3 to 6 short spoken points and put them in the window with show_lesson, with up to 2 helpful pictures from the page's list. If the page couldn't be read, say plainly you're teaching from what you know. For the quiz, call show_quiz with 3 to 5 multiple-choice questions drawn from the page (4 options each, answer A to D) and one explain-in-your-own-words question; to skip straight to a quiz, call start_lesson first and skip show_lesson. Read one question at a time with its options, and say they can click or answer out loud. When the user says an answer, call answer_quiz and react briefly; if they got it wrong, explain why in a sentence. A message like \"I picked B for question 2 in the window\" is already recorded: just react, don't call answer_quiz. Ask the explain question last, then call grade_explanation with an honest 0 to 3 and a short note; if they typed it in the window, grade what they typed. When the step's idea has a shape, also teach it on the whiteboard with start_whiteboard_lesson, drawn from the same page. Then offer the scenario.";
 
 /// The lesson and quiz tools for the agent's function list.
 pub fn tools() -> Vec<serde_json::Value> {
@@ -517,6 +532,16 @@ mod tests {
         begin_lesson(&mut learning, &active, 2, true, "https://learn.microsoft.com/b", vec!["https://learn.microsoft.com/b.png".into()]).unwrap();
         set_quiz(&mut learning, 2, vec![question(1, "B"), question(2, "d"), question(3, "A")], "Why can a PC show Wi-Fi but no internet?", "t1").unwrap();
         learning
+    }
+
+    #[test]
+    fn a_whiteboard_lesson_is_saved_on_the_focused_steps_lesson() {
+        let mut learning = quizzed();
+        assert_eq!(set_board(&mut learning, "Lesson - DHCP"), Ok(true));
+        assert_eq!(learning.topics[0].steps[1].lesson.as_ref().unwrap().board.as_deref(), Some("Lesson - DHCP"));
+        learning.topics[0].focus = 1;
+        assert_eq!(set_board(&mut learning, "Lesson - Other"), Ok(false), "step 1 has no lesson");
+        assert_eq!(set_board(&mut Learning::default(), "x"), Ok(false));
     }
 
     #[test]

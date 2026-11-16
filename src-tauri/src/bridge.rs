@@ -3,7 +3,7 @@
 //!   new every launch; both are in `labs/bridge.json` in the app's data folder.
 //! - Requests with an `Origin` header (web pages) or a `Host` other than
 //!   127.0.0.1/localhost:<port> (DNS rebinding) are refused.
-//! - Every request names a lab folder, which must be a saved built-in lab's
+//! - Every request names a lab folder, which must be a saved lab's
 //!   folder. The API reads lab state and runs Check / Hint / Submit; it never
 //!   reads, writes or opens files.
 
@@ -20,7 +20,7 @@ pub type Acted = Pin<Box<dyn Future<Output = Result<LabView, String>> + Send>>;
 
 /// What the API needs from Flow; the app implements it, tests fake it.
 pub trait Backend: Send + Sync + 'static {
-    /// The lab id for a folder, if it's a saved built-in lab's folder.
+    /// The lab id for a folder, if it's a saved lab's folder.
     fn lab_for(&self, folder: &Path) -> Option<String>;
     fn view(&self, id: &str) -> Option<LabView>;
     fn act(&self, id: String, action: Action) -> Acted;

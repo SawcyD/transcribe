@@ -21,6 +21,7 @@ mod lessons;
 mod labs;
 mod sandbox;
 mod flowlab;
+mod whiteboard_lessons;
 mod bridge;
 mod notes;
 mod resume;
@@ -354,6 +355,11 @@ pub fn run() {
             commands::learning_explain,
             commands::learning_image,
             commands::learning_open_lab,
+            commands::learning_focus,
+            commands::learning_continue,
+            commands::lesson_bar,
+            commands::learning_lesson_board,
+            commands::show_whiteboard_board,
             commands::flowlab_start,
             commands::flowlab_view,
             commands::flowlab_act,

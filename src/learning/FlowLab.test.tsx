@@ -61,7 +61,7 @@ describe("FlowLab", () => {
 
   it("runs Hint, Check step and Submit lab, and opens VS Code and the whiteboard", async () => {
     const spy = actions();
-    render(<FlowLab id="lab1" topic="t1" step={2} actions={spy} />);
+    render(<FlowLab id="lab1" topic="t1" step={2} visualizer actions={spy} />);
     await screen.findByText("3 of 4 steps");
     fireEvent.click(screen.getByRole("button", { name: "Check step" }));
     await waitFor(() => expect(screen.getByRole("region", { name: "Feedback" })).toHaveTextContent("check done"));

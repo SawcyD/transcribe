@@ -91,7 +91,7 @@ export interface JobBoard {
 export type ScenarioKind = "troubleshooting" | "applying";
 export interface LearningScore { criterion: string; points: number; note: string }
 export interface LearningAttempt { at: string; kind: ScenarioKind; scores: LearningScore[]; feedback: string }
-export interface LearningLesson { fromSource: boolean; basedOn: string; points: string[]; images: string[]; candidates: string[] }
+export interface LearningLesson { fromSource: boolean; basedOn: string; points: string[]; images: string[]; candidates: string[]; board?: string | null }
 /** answer is null until the question is answered (the key stays hidden). */
 export interface LearningQuestion { prompt: string; options: string[]; answer: number | null; chosen: number | null }
 export interface LearningQuiz {
@@ -311,10 +311,20 @@ export const native = {
   learningExplain: (topic: string, step: number, answer: string) => call<boolean>("learning_explain", { topic, step, answer }),
   learningImage: (url: string) => call<string>("learning_image", { url }),
   learningOpenLab: (topic: string, step: number) => call<void>("learning_open_lab", { topic, step }),
+  /** Shows a step's lesson, quiz and practice in the window. */
+  learningFocus: (topic: string, step: number) => call<void>("learning_focus", { topic, step }),
+  /** Asks Flow for a stage of a step. Resolves true when a call is live and Flow heard it. */
+  learningContinue: (topic: string, step: number, stage: "lesson" | "quiz" | "practice") => call<boolean>("learning_continue", { topic, step, stage }),
   flowlabStart: () => call<FlowLabView>("flowlab_start"),
   flowlabView: (id: string) => call<FlowLabView>("flowlab_view", { id }),
   flowlabAct: (id: string, action: "check" | "hint" | "submit") => call<FlowLabView>("flowlab_act", { id, action }),
   flowlabTrace: (nums: number[], target: number) => call<FlowLabTrace>("flowlab_trace", { nums, target }),
+  /** The whiteboard's lesson bar moved, paused or resumed. Resolves true when a call is live and Flow heard it. */
+  lessonBar: (event: "moved" | "paused" | "resumed", step: number, total: number) => call<boolean>("lesson_bar", { event, step, total }, false),
+  /** Saves a new whiteboard lesson's board on the learning step whose lesson is open. */
+  learningLessonBoard: (name: string) => call<void>("learning_lesson_board", { name }),
+  /** Opens the whiteboard on a saved board. */
+  openWhiteboardBoard: (name: string) => call<void>("show_whiteboard_board", { name }),
   /** Opens the whiteboard on the binary search visualizer. */
   showBinarySearch: async (options: { mode?: "worked" | "replay"; nums?: number[]; target?: number } = {}) => {
     await call<void>("show_whiteboard");
@@ -405,6 +415,9 @@ export const events = {
     isTauri() ? listen("notes-changed", () => handler()) : Promise.resolve(() => undefined),
   jobsChanged: (handler: () => void): Promise<UnlistenFn> =>
     isTauri() ? listen("jobs-changed", () => handler()) : Promise.resolve(() => undefined),
+  /** Open a saved board (from the learning window). */
+  boardOpen: (handler: (name: string) => void): Promise<UnlistenFn> =>
+    isTauri() ? listen<string>("board-open", ({ payload }) => handler(payload)) : Promise.resolve(() => undefined),
   binarySearchShow: (handler: (options: { mode?: "worked" | "replay"; nums?: number[]; target?: number }) => void): Promise<UnlistenFn> =>
     isTauri() ? listen<{ mode?: "worked" | "replay"; nums?: number[]; target?: number }>("binary-search-show", ({ payload }) => handler(payload ?? {})) : Promise.resolve(() => undefined),
   learningChanged: (handler: () => void): Promise<UnlistenFn> =>

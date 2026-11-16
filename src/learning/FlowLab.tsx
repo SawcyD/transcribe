@@ -22,11 +22,12 @@ const nativeActions: FlowLabActions = {
 const LABELS: Record<LabAction, string> = { check: "Checking…", hint: "Thinking…", submit: "Grading…" };
 
 /**
- * The built-in binary search lab: task, progress checklist, files, tutor
+ * A lab, built-in or one Flow wrote: task, progress checklist, files, tutor
  * feedback and the same Hint / Check step / Submit lab actions VS Code and
  * voice use. Flow owns the state; this view re-reads it whenever it changes.
+ * Only the binary search lab has a whiteboard visualizer.
  */
-export function FlowLab({ id, topic, step, actions = nativeActions }: { id: string; topic: string; step: number; actions?: FlowLabActions }) {
+export function FlowLab({ id, topic, step, story, visualizer = false, actions = nativeActions }: { id: string; topic: string; step: number; story?: string; visualizer?: boolean; actions?: FlowLabActions }) {
   const [lab, setLab] = useState<FlowLabView | null>(null);
   const [busy, setBusy] = useState<LabAction | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -58,14 +59,17 @@ export function FlowLab({ id, topic, step, actions = nativeActions }: { id: stri
   return (
     <section className="learning__card flowlab" aria-label="Lab">
       <h2>Flow Lab · {lab.title}</h2>
+      {story && <p className="learning__rubric">{story}</p>}
       <p className="learning__brief">{lab.task}</p>
 
-      <div className="flowlab__row">
-        <h3>Progress</h3>
-        <span className="learning__points">
-          {done} of {lab.steps.length} steps
-        </span>
-      </div>
+      {lab.steps.length > 0 && (
+        <div className="flowlab__row">
+          <h3>Progress</h3>
+          <span className="learning__points">
+            {done} of {lab.steps.length} steps
+          </span>
+        </div>
+      )}
       <ol className="flowlab__steps" aria-label="Progress">
         {lab.steps.map((item, index) => (
           <li key={item.title} className={item.done ? "flowlab__step--done" : undefined} aria-current={lab.current === index + 1 ? "step" : undefined}>
@@ -123,9 +127,11 @@ export function FlowLab({ id, topic, step, actions = nativeActions }: { id: stri
         <button type="button" className="flowlab__button" onClick={() => void actions.openLab(topic, step).catch(() => undefined)}>
           <ExternalLink size={13} /> Open in VS Code
         </button>
-        <button type="button" className="flowlab__button" onClick={() => void actions.openWhiteboard().catch(() => undefined)}>
-          <PenLine size={13} /> Open whiteboard
-        </button>
+        {visualizer && (
+          <button type="button" className="flowlab__button" onClick={() => void actions.openWhiteboard().catch(() => undefined)}>
+            <PenLine size={13} /> Open whiteboard
+          </button>
+        )}
         <button type="button" className="flowlab__button" disabled={busy !== null} onClick={() => run("hint")}>
           <Lightbulb size={13} /> Hint
         </button>

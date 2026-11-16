@@ -726,6 +726,9 @@ async fn run_tool(app: &AppHandle, settings: &crate::models::AppSettings, chat_i
     if let Some(reply) = crate::learning::run(app, name, &arguments).await {
         return reply;
     }
+    if let Some(reply) = crate::whiteboard_lessons::run(app, name, raw).await {
+        return reply;
+    }
     match name {
         "look_at_screen" if settings.assistant_allow_screen_context => {
             let question = Some(argument("question")).filter(|question| !question.is_empty());
@@ -739,6 +742,11 @@ async fn run_tool(app: &AppHandle, settings: &crate::models::AppSettings, chat_i
         "draw_on_whiteboard" => crate::commands::ask_whiteboard(app, "mermaid", raw).await,
         "add_to_whiteboard" => crate::commands::ask_whiteboard(app, "add", raw).await,
         "read_whiteboard" => crate::commands::ask_whiteboard(app, "read", raw).await,
+        "open_whiteboard" if !argument("name").trim().is_empty() => crate::commands::ask_whiteboard(app, "open_board", raw).await,
+        "open_whiteboard" => match crate::commands::show_whiteboard(app.clone()) {
+            Ok(()) => "Opened the whiteboard.".into(),
+            Err(error) => format!("Couldn't open the whiteboard: {error}"),
+        },
         "erase_from_whiteboard" => crate::commands::ask_whiteboard(app, "erase", raw).await,
         "clear_whiteboard" => crate::commands::ask_whiteboard(app, "clear", raw).await,
         "search_web" => {
@@ -986,6 +994,8 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     prompt.push_str(crate::labs::PROMPT);
     prompt.push(' ');
     prompt.push_str(crate::flowlab::PROMPT);
+    prompt.push(' ');
+    prompt.push_str(crate::whiteboard_lessons::PROMPT);
     for section in [profile, memory].into_iter().flatten() {
         prompt.push_str("\n\n");
         prompt.push_str(section);
@@ -1138,6 +1148,11 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     tools.push(tool("recall_conversations", "Search earlier saved conversations with the user, for when they mention something you discussed before.", "topic", "A few topic words, like the company, role or project name"));
     tools.push(tool("remember","Save a short fact or preference about the user to their flow.md profile, so you know it in future conversations.", "fact", "One sentence, for example: Prefers TypeScript and Rust for code"));
     tools.push(serde_json::json!({
+        "name": "open_whiteboard",
+        "description": "Open and focus the Flow whiteboard. With a name, open that saved board, or create it if it's new.",
+        "parameters": { "type": "object", "properties": { "name": { "type": "string", "description": "Optional board name: letters, numbers, spaces, - and _" } } }
+    }));
+    tools.push(serde_json::json!({
         "name": "read_whiteboard",
         "description": "Get everything on the whiteboard as a list: id, type, position, size, text, colour and link of each element.",
         "parameters": { "type": "object", "properties": {} }
@@ -1176,6 +1191,7 @@ If the user asks for a mock interview, interview prep or interview mode, become 
     tools.extend(crate::lessons::tools());
     tools.extend(crate::labs::tools());
     tools.extend(crate::flowlab::tools());
+    tools.extend(crate::whiteboard_lessons::tools());
     settings["agent"]["think"]["functions"] = tools.into();
     settings
 }
@@ -1324,7 +1340,9 @@ mod tests {
         assert_eq!(settings["agent"]["think"]["functions"][1]["parameters"]["required"][0], "name");
         // With screen and actions off, only the whiteboard tools are offered.
         let functions = &agent_settings(&setup("flux-kit-en"))["agent"]["think"]["functions"];
-        assert_eq!(functions.as_array().map(Vec::len), Some(38));
+        assert_eq!(functions.as_array().map(Vec::len), Some(45));
+        assert!(functions.to_string().contains("\"name\":\"lesson_resume\""));
+        assert!(functions.as_array().unwrap().iter().any(|tool| tool["name"] == "open_whiteboard"));
         assert!(prompt.contains("check_lab_step") && functions.to_string().contains("\"name\":\"show_binary_search\""));
         assert!(prompt.contains("create_lab"));
         assert!(prompt.contains("show_quiz"));

@@ -59,13 +59,25 @@ describe("LearningView", () => {
     expect(screen.getByRole("combobox", { name: "Topic" })).toHaveValue("t1");
   });
 
-  it("shows the open scenario with its rubric, and the latest grade", () => {
-    render(<LearningView store={store} />);
+  it("opens on the step with a scenario, and shows a clicked step's latest grade", () => {
+    const spy = actions();
+    render(<LearningView store={store} actions={spy} />);
     expect(screen.getByText("Caller: I'm locked out of my account")).toBeInTheDocument();
     expect(screen.getByText(/Scenario · step 3/)).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Next up" })).toHaveTextContent("step 3 of 3");
+    expect(screen.queryByText(/Last grade/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /DHCP and DNS/ }));
+    expect(spy.focus).toHaveBeenCalledWith("t1", 2);
     expect(screen.getByText(/Last grade · step 2 · 58%/)).toBeInTheDocument();
     expect(screen.getByText("Check the lease first")).toBeInTheDocument();
     expect(screen.getByText("note 2")).toBeInTheDocument();
+    expect(screen.queryByText(/Scenario · step 3/)).toBeNull();
+  });
+
+  it("keeps the binary search lab off other topics' steps", () => {
+    render(<LearningView store={store} actions={actions()} />);
+    expect(screen.queryByRole("button", { name: "Start the binary search lab" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Try the built-in binary search lab" })).toBeInTheDocument();
   });
 
   it("says how to start when nothing is saved", () => {
@@ -108,19 +120,88 @@ function quizStore(fromSource = true): LearningStore {
   };
 }
 
-const actions = () => ({ answer: vi.fn(() => Promise.resolve()), explain: vi.fn(() => Promise.resolve(false)), image: vi.fn(() => Promise.resolve("data:image/png;base64,AA==")), openLab: vi.fn(() => Promise.resolve()) });
+function actions(heard = false) {
+  return {
+    answer: vi.fn(() => Promise.resolve()),
+    explain: vi.fn(() => Promise.resolve(false)),
+    image: vi.fn(() => Promise.resolve("data:image/png;base64,AA==")),
+    openLab: vi.fn(() => Promise.resolve()),
+    focus: vi.fn(() => Promise.resolve()),
+    next: vi.fn(() => Promise.resolve(heard)),
+    startBinarySearch: vi.fn(() => Promise.resolve()),
+    openBoard: vi.fn(() => Promise.resolve()),
+  };
+}
+
+describe("the path through a step", () => {
+  it("says what's next and asks Flow for it", async () => {
+    const spy = actions(true);
+    render(<LearningView store={quizStore()} actions={spy} />);
+    // Step 1 has nothing yet, so it is next, on its lesson; Flow's focus (step 2) is what's shown.
+    const next = screen.getByRole("region", { name: "Next up" });
+    expect(next).toHaveTextContent("Next up · step 1 of 2");
+    expect(next).toHaveTextContent("Lesson: Flow teaches it from Microsoft Learn.");
+    expect(screen.getByRole("region", { name: "Quiz" })).toBeInTheDocument();
+    fireEvent.click(within(next).getByRole("button", { name: /Start lesson/ }));
+    expect(spy.next).toHaveBeenCalledWith("t1", 1, "lesson");
+    await waitFor(() => expect(within(next).getByRole("status")).toHaveTextContent("Asked Flow."));
+    expect(screen.getByRole("region", { name: "Lesson" })).toHaveTextContent("No lesson on this step yet");
+  });
+
+  it("says how to pick up when Flow isn't in a call", async () => {
+    const spy = actions(false);
+    render(<LearningView store={quizStore()} actions={spy} />);
+    fireEvent.click(screen.getByRole("tab", { name: /Practice/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Practise with Flow" }));
+    expect(spy.next).toHaveBeenCalledWith("t1", 2, "practice");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(/Flow isn't in a call/));
+  });
+
+  it("shows one stage at a time, starting on the one the step is at", () => {
+    render(<LearningView store={quizStore()} actions={actions()} />);
+    expect(screen.getByRole("tab", { name: /Quiz 1\/3/ })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("region", { name: "Lesson" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /Lesson/ }));
+    expect(screen.getByRole("region", { name: "Lesson" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Quiz" })).toBeNull();
+  });
+
+  it("says when every step is passed", () => {
+    const done = structuredClone(store);
+    done.topics[0].scenario = null;
+    done.topics[0].steps = [done.topics[0].steps[0]];
+    render(<LearningView store={done} actions={actions()} />);
+    expect(screen.getByRole("region", { name: "Next up" })).toHaveTextContent("Every step is passed");
+  });
+});
 
 describe("lessons and quizzes", () => {
+  it("opens a lesson's whiteboard from the Lesson tab, only when it has one", () => {
+    const spy = actions();
+    const taught = quizStore();
+    taught.topics[0].steps[1].lesson!.board = "Lesson - DHCP";
+    render(<LearningView store={taught} actions={spy} />);
+    fireEvent.click(screen.getByRole("tab", { name: /Lesson/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Open on whiteboard" }));
+    expect(spy.openBoard).toHaveBeenCalledWith("Lesson - DHCP");
+    cleanup();
+    render(<LearningView store={quizStore()} actions={actions()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /Lesson/ }));
+    expect(screen.queryByRole("button", { name: "Open on whiteboard" })).toBeNull();
+  });
+
   it("shows the focused step's lesson with its source, or says it's from Flow's own knowledge", () => {
     render(<LearningView store={quizStore()} actions={actions()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /Lesson/ }));
     const lesson = screen.getByRole("region", { name: "Lesson" });
     expect(lesson).toHaveTextContent("Lesson · step 2: DHCP and DNS");
     expect(lesson).toHaveTextContent("Based on: Microsoft Learn");
     expect(within(lesson).getAllByRole("listitem")).toHaveLength(3);
     cleanup();
     render(<LearningView store={quizStore(false)} actions={actions()} />);
-    expect(screen.getByRole("region", { name: "Lesson" })).toHaveTextContent("From Flow's own knowledge");
     expect(screen.getByRole("region", { name: "Quiz" })).toHaveTextContent("From Flow's own knowledge");
+    fireEvent.click(screen.getByRole("tab", { name: /Lesson/ }));
+    expect(screen.getByRole("region", { name: "Lesson" })).toHaveTextContent("From Flow's own knowledge");
   });
 
   it("marks answered questions and lets unanswered ones be clicked", () => {
@@ -173,17 +254,35 @@ describe("code labs", () => {
     return store;
   }
 
-  it("shows the lab's story, its last run and an open button", () => {
-    const spy = { ...actions(), openLab: vi.fn(() => Promise.resolve()) };
-    render(<LearningView store={labStore()} actions={spy} />);
-    const lab = screen.getByRole("region", { name: "Lab" });
+  it("gives a lab Flow wrote the full lab view: story, checklist, hint, check and submit", async () => {
+    const view = {
+      id: "lab1",
+      title: "Fix the customer search",
+      task: "Make find_customer ignore case.",
+      folder: "",
+      files: ["README.md", "customers.py", "test_visible.py"],
+      steps: [
+        { title: "Exact match", done: true },
+        { title: "Ignore case", done: false },
+      ],
+      current: 2,
+      feedback: "test_case is failing.",
+      lastCheck: null,
+      submission: null,
+    };
+    const labActions = { view: vi.fn(() => Promise.resolve(view)), act: vi.fn(() => Promise.resolve(view)), openLab: vi.fn(() => Promise.resolve()), openWhiteboard: vi.fn(() => Promise.resolve()) };
+    render(<LearningView store={labStore()} actions={actions()} labActions={labActions} />);
+    const lab = await screen.findByRole("region", { name: "Lab" });
+    expect(labActions.view).toHaveBeenCalledWith("lab1");
     expect(lab).toHaveTextContent("Fix the customer search");
     expect(lab).toHaveTextContent("Acme's support tool can't find customers by name.");
-    expect(lab).toHaveTextContent("Graded 9/11 (82%)");
-    expect(lab).toHaveTextContent("failing: test_empty (hidden)");
-    expect(lab).toHaveTextContent("02-fix-the-customer-search");
+    expect(lab).toHaveTextContent("1 of 2 steps");
+    expect(lab).toHaveTextContent("test_case is failing.");
+    expect(within(lab).queryByRole("button", { name: /Open whiteboard/ })).toBeNull();
+    fireEvent.click(within(lab).getByRole("button", { name: /Hint/ }));
+    expect(labActions.act).toHaveBeenCalledWith("lab1", "hint");
     fireEvent.click(within(lab).getByRole("button", { name: "Open in VS Code" }));
-    expect(spy.openLab).toHaveBeenCalledWith("t1", 2);
+    expect(labActions.openLab).toHaveBeenCalledWith("t1", 2);
     const row = within(screen.getByRole("list", { name: "Roadmap" })).getAllByRole("listitem")[1];
     expect(row).toHaveTextContent("Lab 82%");
     expect(row).toHaveAttribute("data-status", "passed");

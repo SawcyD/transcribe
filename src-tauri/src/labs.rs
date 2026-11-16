@@ -61,17 +61,95 @@ pub struct Lab {
     pub runs: Vec<LabRun>,
     /// "binary-search" for a built-in lab (see flowlab.rs); empty for Flow's own.
     pub builtin: String,
-    /// Built-in labs: each progress step done, from the latest check.
+    /// Flow's own labs: the checklist, each step with its visible tests and
+    /// hints. The built-in lab's is authored (flowlab.rs `content`).
+    pub guide: Vec<GuideStep>,
+    /// Each progress step done, from the latest check.
     pub progress: Vec<bool>,
-    /// Built-in labs: hints given so far, per step.
+    /// Hints given so far, per step.
     pub hint_level: Vec<u8>,
-    /// Built-in labs: the tutor's latest feedback.
+    /// The tutor's latest feedback.
     pub feedback: String,
     pub last_check: Option<LabRun>,
     pub submission: Option<Submission>,
 }
 
-/// A built-in lab's graded submission, as shown to the learner.
+/// One step of a lab's checklist: done when all of its visible tests pass.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GuideStep {
+    pub title: String,
+    pub tests: Vec<String>,
+    /// Smallest nudge first; never the solution.
+    pub hints: Vec<String>,
+}
+
+const MAX_STEPS: usize = 8;
+const MAX_HINTS: usize = 3;
+const MAX_HINT_CHARS: usize = 300;
+
+/// The test methods in a unittest file, in the order they're written.
+pub fn test_names(source: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("def test_") else { continue };
+        let name: String = format!("test_{}", rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// "test_ignores_case" -> "Ignores case".
+fn step_title(test: &str) -> String {
+    let words = test.strip_prefix("test_").unwrap_or(test).replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(|| "Pass the test".to_owned(), |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// A checklist with one step per visible test, for a lab without its own.
+pub fn guide_from_tests(mut tests: Vec<String>) -> Vec<GuideStep> {
+    tests.dedup();
+    tests.into_iter().map(|test| GuideStep { title: step_title(&test), tests: vec![test], hints: Vec::new() }).collect()
+}
+
+/// A new lab's checklist: Flow's steps when it sent some, checked against
+/// the visible tests, plus a step for any visible test it left out.
+pub fn guide(lab: &NewLab) -> Result<Vec<GuideStep>, String> {
+    let visible = test_names(&lab.visible_tests);
+    if lab.steps.is_empty() {
+        return Ok(guide_from_tests(visible));
+    }
+    if lab.steps.len() > MAX_STEPS {
+        return Err(format!("A lab has at most {MAX_STEPS} steps."));
+    }
+    let mut steps: Vec<GuideStep> = Vec::new();
+    for step in &lab.steps {
+        let title = step.title.trim();
+        if title.is_empty() || step.tests.is_empty() {
+            return Err("Every step needs a title and at least one visible test name.".into());
+        }
+        if let Some(unknown) = step.tests.iter().find(|test| !visible.contains(test)) {
+            return Err(format!("Step \"{title}\" names {unknown}, which isn't a test in visible_tests."));
+        }
+        if let Some(repeat) = step.tests.iter().find(|test| steps.iter().any(|earlier| earlier.tests.contains(test))) {
+            return Err(format!("{repeat} is on two steps; put each test on one."));
+        }
+        let hints = step.hints.iter().map(|hint| hint.trim().chars().take(MAX_HINT_CHARS).collect::<String>()).filter(|hint| !hint.is_empty()).take(MAX_HINTS).collect();
+        steps.push(GuideStep { title: title.to_owned(), tests: step.tests.clone(), hints });
+    }
+    let left: Vec<String> = visible.into_iter().filter(|test| !steps.iter().any(|step| step.tests.contains(test))).collect();
+    steps.extend(guide_from_tests(left));
+    Ok(steps)
+}
+
+/// Marks a lab folder so the Flow Lab panel opens beside the editor.
+pub fn mark(folder: &Path, kind: &str, id: &str) -> Result<(), String> {
+    std::fs::write(folder.join(".flowlab"), serde_json::json!({ "lab": kind, "id": id }).to_string()).map_err(|error| error.to_string())
+}
+
+/// A lab's graded submission, as shown to the learner.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Submission {
@@ -101,6 +179,8 @@ pub struct NewLab {
     pub visible_tests: String,
     pub hidden_tests: String,
     pub solution: Vec<LabFile>,
+    /// Optional checklist: steps in order, each with visible test names and hints.
+    pub steps: Vec<GuideStep>,
 }
 
 fn module_name_ok(name: &str) -> bool {
@@ -573,7 +653,7 @@ pub fn badge(step: &crate::learning::Step) -> String {
 }
 
 /// What Flow knows about code labs, for its prompt.
-pub const PROMPT: &str = "For coding topics you can build a hands-on Python lab: offer one after the quiz, or instead of a scenario when the step is about writing code. Call create_lab with the step and a small made-up company codebase: one clear task, 1 to 3 short files, 3 to 8 visible tests and 2 to 5 hidden tests covering edge cases, and your own reference solution with the same file names. Use only plain Python and the standard modules unittest, typing, collections, heapq, bisect, math, itertools, functools, dataclasses, re, string, random, statistics, enum, abc, copy, operator, decimal and fractions; no files, input, eval or dunder tricks. The app checks the lab first; if create_lab says a check failed, fix the lab and call it again rather than handing it out. Once it opens in VS Code, tell the story in two sentences and the task in one. When the user asks what an error means or why a test fails, call run_lab_tests and explain the first failure in plain words, without giving away the whole fix unless they ask; for errors outside the tests, look at the screen if you can. When they say they're done, call grade_lab and say the score and one tip. open_lab reopens the folder.";
+pub const PROMPT: &str = "For coding topics you can build a hands-on Python lab: offer one after the quiz, or instead of a scenario when the step is about writing code. Call create_lab with the step and a small made-up company codebase: one clear task, 1 to 3 short files, 3 to 8 visible tests and 2 to 5 hidden tests covering edge cases, and your own reference solution with the same file names. Also send steps: 2 to 5 in the order to tackle them, each with a short title, the visible test names it covers, and 1 to 3 hints from a small nudge to nearly there, never the solution code. Use only plain Python and the standard modules unittest, typing, collections, heapq, bisect, math, itertools, functools, dataclasses, re, string, random, statistics, enum, abc, copy, operator, decimal and fractions; no files, input, eval or dunder tricks. The app checks the lab first; if create_lab says a check failed, fix the lab and call it again rather than handing it out. Once it opens in VS Code, with the Flow Lab panel beside the code, tell the story in two sentences and the task in one. When the user asks what an error means or why a test fails, call check_lab_step and explain the first failure in plain words, without giving away the whole fix unless they ask; for errors outside the tests, look at the screen if you can. When they say they're done, call submit_lab and say the score and one tip. open_lab reopens the folder.";
 
 /// The lab tools for the agent's function list.
 pub fn tools() -> Vec<serde_json::Value> {
@@ -598,20 +678,23 @@ pub fn tools() -> Vec<serde_json::Value> {
                     "files": file_list("The starter code the user changes"),
                     "visible_tests": { "type": "string", "description": "test_visible.py: unittest tests the user can see and run" },
                     "hidden_tests": { "type": "string", "description": "test_hidden.py: unittest edge-case tests used only for the grade" },
-                    "solution": file_list("Your reference solution: the same file names as the starter")
+                    "solution": file_list("Your reference solution: the same file names as the starter"),
+                    "steps": {
+                        "type": "array",
+                        "description": "The checklist, in the order to tackle it: 2 to 5 steps that together cover every visible test",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string", "description": "Short, like: Match names ignoring case" },
+                                "tests": { "type": "array", "items": { "type": "string" }, "description": "Visible test method names this step covers, like test_case" },
+                                "hints": { "type": "array", "items": { "type": "string" }, "description": "1 to 3 hints, smallest nudge first; never the solution code" }
+                            },
+                            "required": ["title", "tests", "hints"]
+                        }
+                    }
                 },
                 "required": ["step", "title", "story", "task", "files", "visible_tests", "hidden_tests", "solution"]
             }
-        }),
-        serde_json::json!({
-            "name": "run_lab_tests",
-            "description": "Run the visible tests on the user's current lab code and get the output, to explain an error or a failing test.",
-            "parameters": { "type": "object", "properties": {} }
-        }),
-        serde_json::json!({
-            "name": "grade_lab",
-            "description": "Grade the user's lab with the visible and hidden tests and save the score on the step.",
-            "parameters": { "type": "object", "properties": {} }
         }),
         serde_json::json!({
             "name": "open_lab",
@@ -658,7 +741,6 @@ fn now() -> String {
     chrono::Local::now().to_rfc3339()
 }
 
-const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String {
     use tauri::Manager;
@@ -670,6 +752,10 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
     if let Err(problem) = check_shape(&lab).and_then(|()| text_filter(&lab)) {
         return problem;
     }
+    let steps = match guide(&lab) {
+        Ok(steps) => steps,
+        Err(problem) => return problem,
+    };
     let Some(python) = find_python() else {
         return NO_PYTHON.into();
     };
@@ -684,11 +770,12 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
     let folder = lab_folder(&documents.join("VoiceFlow Labs"), &topic.title, step, &lab.title);
     let private = labs.join(&id);
     let checked = {
-        let (lab, folder, private, labs) = (lab.clone(), folder.clone(), private.clone(), labs.clone());
+        let (lab, folder, private, labs, id) = (lab.clone(), folder.clone(), private.clone(), labs.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
             ast_check(&python, &lab)?;
             verify(crate::sandbox::shared(&labs)?, &lab)?;
-            write_lab(&folder, &private, &lab)
+            write_lab(&folder, &private, &lab)?;
+            mark(&folder, "generated", &id)
         })
         .await
         .unwrap_or_else(|error| Err(error.to_string()))
@@ -704,8 +791,13 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
         folder: folder.to_string_lossy().into_owned(),
         files: lab.files.iter().map(|file| file.name.clone()).collect(),
         created: now(),
+        progress: vec![false; steps.len()],
+        feedback: "Start with step 1. Use Check step whenever you want to see where you are.".into(),
+        guide: steps,
         ..Lab::default()
     };
+    let first_step = record.guide.first().map(|step| step.title.clone()).unwrap_or_default();
+    let step_count = record.guide.len();
     let saved = crate::learning::update(app, |learning| {
         let topic = learning.topics.iter_mut().find(|saved| saved.id == topic.id).ok_or("That topic was removed.")?;
         topic.focus = step;
@@ -717,68 +809,33 @@ async fn create(app: &tauri::AppHandle, arguments: &serde_json::Value) -> String
     }
     let opened = open_in_editor(&folder);
     let _ = crate::learning::show(app);
-    format!("{opened} The lab is at {}. Story: {} Task: {} Tell the story in two sentences and the task in one.", folder.display(), lab.story.trim(), lab.task.trim())
+    format!(
+        "{opened} The lab is at {}. Story: {} Task: {} It has {step_count} steps; the first is: {first_step}. Tell the story in two sentences and the task in one.",
+        folder.display(),
+        lab.story.trim(),
+        lab.task.trim()
+    )
 }
 
-async fn test_run(app: &tauri::AppHandle, graded: bool) -> String {
-    let Some((topic, step, lab)) = crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) else {
-        return "There's no lab yet. Build one with create_lab.".into();
-    };
-    // The built-in lab checks and grades its own way (steps, feedback, hints).
-    if lab.builtin == crate::flowlab::BUILTIN {
-        let tool = if graded { "submit_lab" } else { "check_lab_step" };
-        return crate::flowlab::run(app, tool, &serde_json::Value::Null).await.unwrap_or_default();
+/// Opens a saved lab's folder, marking it first so the Flow Lab panel shows
+/// (labs made before every lab had the panel have no marker).
+pub fn reopen(lab: &Lab) -> String {
+    let folder = Path::new(&lab.folder);
+    if folder.is_dir() && !folder.join(".flowlab").exists() {
+        let _ = mark(folder, if lab.builtin.is_empty() { "generated" } else { &lab.builtin }, &lab.id);
     }
-    let Ok(labs) = data_dir(app) else {
-        return "Couldn't find the lab's private files.".into();
-    };
-    let (folder, private, files) = (PathBuf::from(&lab.folder), labs.join(&lab.id), lab.files.clone());
-    let ran = tokio::task::spawn_blocking(move || crate::sandbox::shared(&labs).map(|sandbox| lab_run(sandbox, &folder, &private, &files, graded, LIMIT))).await;
-    let mut run = match ran {
-        Ok(Ok(run)) => run,
-        // No sandbox, no run: learner code never runs unisolated.
-        Ok(Err(problem)) => return problem,
-        Err(error) => LabRun { output: error.to_string(), ..LabRun::default() },
-    };
-    run.at = now();
-    let failing = run.failing.clone();
-    let output = std::mem::take(&mut run.output);
-    // A grade keeps only the runner's counts and test names: hidden tests sit
-    // in the run folder, so nothing the code printed is stored or shown.
-    run.output = if graded { String::new() } else { output.clone() };
-    let (passed, total, timed_out, score) = (run.passed, run.total, run.timed_out, percent(&run));
-    let saved = crate::learning::update(app, |learning| {
-        let step = learning.topics.iter_mut().find(|saved| saved.id == topic).and_then(|topic| topic.steps.get_mut(step - 1)).ok_or("The lab's step is gone.")?;
-        let lab = step.labs.iter_mut().find(|saved| saved.id == lab.id).ok_or("The lab is gone.")?;
-        lab.runs.push(run);
-        Ok(())
-    });
-    if let Err(problem) = saved {
-        return problem;
-    }
-    if timed_out {
-        return format!("The tests were stopped after {} seconds: the code probably has a loop that never ends.", LIMIT.as_secs());
-    }
-    if total == 0 {
-        return crate::resume::as_reference("the lab's test output (it didn't get to run any tests)", &tail(&output));
-    }
-    if graded {
-        let verdict = if score >= crate::learning::PASS_PERCENT { "the step is passed" } else { "not passed yet (75% needed)" };
-        let failing = if failing.is_empty() { String::new() } else { format!(" Failing: {}.", failing.join(", ")) };
-        format!("Graded: {passed}/{total} tests ({score}%), {verdict}.{failing} Say the score and one tip; don't reveal the hidden tests' code.")
-    } else {
-        format!("Visible tests: {passed}/{total} passed.\n{}", crate::resume::as_reference("the lab's test output, from the user's code", &output))
-    }
+    open_in_editor(folder)
 }
 
 /// Runs a lab tool, or None when the name isn't one of them.
 pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Value) -> Option<String> {
     Some(match name {
         "create_lab" => create(app, arguments).await,
-        "run_lab_tests" => test_run(app, false).await,
-        "grade_lab" => test_run(app, true).await,
+        // Older names for check_lab_step and submit_lab, in case Flow uses them.
+        "run_lab_tests" => crate::flowlab::act_spoken(app, crate::flowlab::Action::Check).await,
+        "grade_lab" => crate::flowlab::act_spoken(app, crate::flowlab::Action::Submit).await,
         "open_lab" => match crate::learning::read(app).ok().and_then(|learning| open_lab(&learning)) {
-            Some((_, _, lab)) => open_in_editor(Path::new(&lab.folder)),
+            Some((_, _, lab)) => reopen(&lab),
             None => "There's no lab yet. Build one with create_lab.".into(),
         },
         _ => return crate::flowlab::run(app, name, arguments).await,
@@ -801,6 +858,7 @@ pub(crate) mod tests {
                 name: "customers.py".into(),
                 content: "def find_customer(customers, name):\n    for customer in customers:\n        if customer.lower() == name.lower():\n            return customer\n    return None\n".into(),
             }],
+            steps: Vec::new(),
         }
     }
 
@@ -1051,8 +1109,25 @@ mod tool_tests {
     #[test]
     fn lab_tools_and_prompt() {
         let names: Vec<String> = tools().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(names, ["create_lab", "run_lab_tests", "grade_lab", "open_lab"]);
-        assert!(PROMPT.contains("create_lab") && PROMPT.contains("run_lab_tests"));
+        assert_eq!(names, ["create_lab", "open_lab"], "checking and submitting are flowlab.rs's tools, for every lab");
+        assert!(PROMPT.contains("create_lab") && PROMPT.contains("check_lab_step") && PROMPT.contains("submit_lab"));
+    }
+
+    #[test]
+    fn a_labs_checklist_comes_from_flows_steps_or_its_visible_tests() {
+        use super::{guide, GuideStep};
+        let mut lab = super::tests::good_lab();
+        let titles = |steps: &[GuideStep]| steps.iter().map(|step| step.title.clone()).collect::<Vec<_>>();
+        assert_eq!(titles(&guide(&lab).unwrap()), ["Exact", "Case"], "one step per visible test, in file order");
+        lab.steps = vec![GuideStep { title: " Ignore case ".into(), tests: vec!["test_case".into()], hints: vec!["Compare lowercased names.".into(), " ".into(), "x".repeat(900)] }];
+        let steps = guide(&lab).unwrap();
+        assert_eq!(titles(&steps), ["Ignore case", "Exact"], "a visible test Flow left out gets its own step");
+        assert_eq!(steps[0].hints.len(), 2, "blank hints dropped");
+        assert_eq!(steps[0].hints[1].len(), 300, "long hints cut");
+        lab.steps[0].tests = vec!["test_missing".into()];
+        assert!(guide(&lab).unwrap_err().contains("isn't a test in visible_tests"), "hidden test names can't be steps");
+        lab.steps = vec![GuideStep { title: "A".into(), tests: vec!["test_case".into()], ..Default::default() }, GuideStep { title: "B".into(), tests: vec!["test_case".into()], ..Default::default() }];
+        assert!(guide(&lab).unwrap_err().contains("two steps"));
     }
 
     #[test]

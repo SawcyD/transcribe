@@ -548,7 +548,7 @@ pub fn learning_open_lab(app: AppHandle, topic: String, step: usize) -> Result<(
         .and_then(|saved| saved.steps.get(step.wrapping_sub(1)))
         .and_then(|saved| saved.labs.iter().max_by(|a, b| a.created.cmp(&b.created)))
         .ok_or_else(|| AppError::Configuration("that step has no lab".into()))?;
-    crate::labs::open_in_editor(std::path::Path::new(&lab.folder));
+    crate::labs::reopen(lab);
     Ok(())
 }
 
@@ -558,11 +558,11 @@ pub async fn flowlab_start(app: AppHandle) -> Result<crate::flowlab::LabView, Ap
     crate::flowlab::start(&app).await.map_err(AppError::Configuration)
 }
 
-/// The binary search lab as the lab view shows it.
+/// A lab as the lab view shows it.
 #[tauri::command]
 pub fn flowlab_view(app: AppHandle, id: String) -> Result<crate::flowlab::LabView, AppError> {
     let learning = crate::learning::read(&app)?;
-    crate::flowlab::find_lab(&learning, &id).filter(|lab| lab.builtin == crate::flowlab::BUILTIN).map(|lab| crate::flowlab::view(&lab)).ok_or_else(|| AppError::Configuration("that lab isn't open".into()))
+    crate::flowlab::find_lab(&learning, &id).map(|lab| crate::flowlab::view(&lab)).ok_or_else(|| AppError::Configuration("that lab isn't open".into()))
 }
 
 /// My Code Replay: the open binary search lab's own search.py, traced in the
@@ -621,6 +621,63 @@ pub fn learning_select(app: AppHandle, id: String) -> Result<(), AppError> {
         Ok(())
     })
     .map_err(AppError::Configuration)
+}
+
+/// Shows a step's lesson, quiz and practice in the window (a clicked roadmap row).
+#[tauri::command]
+pub fn learning_focus(app: AppHandle, topic: String, step: usize) -> Result<(), AppError> {
+    crate::learning::update(&app, |learning| focus(learning, &topic, step).map(|_| ())).map_err(AppError::Configuration)
+}
+
+fn focus<'a>(learning: &'a mut crate::learning::Learning, topic: &str, step: usize) -> Result<&'a crate::learning::Topic, String> {
+    let saved = learning.topics.iter_mut().find(|saved| saved.id == topic).ok_or("that topic isn't saved")?;
+    if step == 0 || step > saved.steps.len() {
+        return Err("that step isn't on the roadmap".into());
+    }
+    saved.focus = step;
+    Ok(saved)
+}
+
+/// "Start lesson", "Start quiz" or "Practise" clicked in the window: shows
+/// that step and asks Flow for the stage. Returns whether Flow heard it (a
+/// call is live); otherwise the step stays shown for the next call.
+#[tauri::command]
+pub async fn learning_continue(app: AppHandle, state: State<'_, AppState>, topic: String, step: usize, stage: String) -> Result<bool, AppError> {
+    let stage = crate::learning::Stage::parse(&stage).ok_or_else(|| AppError::Configuration("unknown stage".into()))?;
+    let message = crate::learning::update(&app, |learning| focus(learning, &topic, step).map(|saved| crate::learning::continue_message(saved, step, stage)))
+        .map_err(AppError::Configuration)?;
+    if !crate::voice_agent::is_running(&state).await {
+        return Ok(false);
+    }
+    agent_send_message(app, state, message, Vec::new()).await?;
+    Ok(true)
+}
+
+/// A whiteboard lesson started: remember its board on the learning step being taught.
+#[tauri::command]
+pub fn learning_lesson_board(app: AppHandle, name: String) -> Result<(), AppError> {
+    crate::learning::update(&app, |learning| crate::lessons::set_board(learning, &name)).map(|_| ()).map_err(AppError::Configuration)
+}
+
+/// Opens the whiteboard on a saved board (the learning window's "Open on whiteboard").
+#[tauri::command]
+pub fn show_whiteboard_board(app: AppHandle, name: String) -> Result<(), AppError> {
+    show_whiteboard(app.clone())?;
+    app.emit_to("whiteboard", "board-open", name).map_err(|error| AppError::Windows(error.to_string()))
+}
+
+/// The whiteboard's lesson bar moved, paused or resumed. Returns whether
+/// Flow heard it (a call is live); without a call the bar only steps the drawing.
+#[tauri::command]
+pub async fn lesson_bar(app: AppHandle, state: State<'_, AppState>, event: String, step: usize, total: usize) -> Result<bool, AppError> {
+    let Some(message) = crate::whiteboard_lessons::bar_message(&event, step, total) else {
+        return Err(AppError::Configuration("unknown lesson bar event".into()));
+    };
+    if !crate::voice_agent::is_running(&state).await {
+        return Ok(false);
+    }
+    agent_send_message(app, state, message, Vec::new()).await?;
+    Ok(true)
 }
 
 /// Opens a roadmap step's source; only addresses that are on a saved roadmap.

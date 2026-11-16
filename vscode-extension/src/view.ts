@@ -88,10 +88,14 @@ function lab(state: Extract<State, { kind: "lab" }>): string {
   <h2>${escape(lab.title)}</h2>
   <p>${escape(lab.task)}</p>
 </section>
-<section class="card">
+${
+    lab.steps.length
+      ? `<section class="card">
   <div class="row"><h3>Progress</h3><span class="muted">${done} of ${lab.steps.length} steps</span></div>
   <ol>${steps}</ol>
-</section>
+</section>`
+      : ""
+  }
 ${lab.feedback ? `<section class="card feedback"><h3>Feedback</h3><p>${escape(lab.feedback)}</p></section>` : ""}
 ${submission}
 ${busy ? `<p class="muted">${escape(busy)}</p>` : ""}${problem ? `<p class="fail">${escape(problem)}</p>` : ""}

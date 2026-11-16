@@ -6,6 +6,10 @@ import { emit } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { events, isTauri, native } from "../lib/native";
 import { BinarySearchPanel, type Frame, type Mode } from "./BinarySearchPanel";
+import { applyLesson, isMark, withoutMarks } from "./boardScene";
+import { checkPlan, expand, LESSON_PREFIX, outline, sceneAt, type Box } from "./lesson";
+import { LessonBar } from "./LessonBar";
+import { boardName, move, NO_LESSON, stepReply, type LessonMove, type SavedLesson } from "./lessonRunner";
 import { frameSkeletons, VIZ_PREFIX } from "./vizScene";
 
 const LAST_BOARD_KEY = "voiceflow.whiteboard.last";
@@ -13,6 +17,7 @@ const LAST_BOARD_KEY = "voiceflow.whiteboard.last";
 const LEGACY_KEY = "voiceflow.whiteboard";
 /** Must match `whiteboard_path` in commands.rs. */
 const VALID_NAME = /^[\p{L}\p{N} _-]{1,60}$/u;
+const BAD_NAME = "Board names can use letters, numbers, spaces, - and _ (60 at most).";
 
 // The handwriting fonts ship with the app (public/excalidraw/fonts). Left
 // alone, Excalidraw fetches them from a CDN, which the app's CSP blocks.
@@ -77,7 +82,7 @@ async function addImage(api: ExcalidrawImperativeAPI, args: { dataURL: string; m
 
 /** What Flow gets back from `read_whiteboard`: the board as a compact list. */
 function describe(api: ExcalidrawImperativeAPI): string {
-  const elements = api.getSceneElements();
+  const elements = withoutMarks(api.getSceneElements());
   if (elements.length === 0) return "The whiteboard is empty.";
   const items = elements.slice(0, 200).map((element) => ({
     id: element.id,
@@ -93,9 +98,60 @@ function describe(api: ExcalidrawImperativeAPI): string {
   return `${JSON.stringify(items)}\nFreehand drawings and images are listed but their contents can't be read here.`;
 }
 
+/** Converts skeletons, tagging every element (labels included) so it can be found again. */
+function convertTagged(skeletons: Skeletons, tag: "lesson" | "flowMark"): Elements {
+  return convertToExcalidrawElements(skeletons, { regenerateIds: false }).map((element) => ({ ...element, customData: { ...element.customData, [tag]: true } })) as Elements;
+}
+
+/** Draws a lesson step and returns its outlines and tags, so the view can follow them. */
+function drawStep(api: ExcalidrawImperativeAPI, lesson: SavedLesson): Elements {
+  const { shapes, marks } = sceneAt(lesson.plan, lesson.at);
+  const fresh = convertTagged(shapes, "lesson");
+  const overlay = convertTagged(marks, "flowMark");
+  api.updateScene({ elements: applyLesson(api.getSceneElements() as Elements, fresh, overlay), captureUpdate: CaptureUpdateAction.NEVER });
+  return overlay;
+}
+
+/** A saved lesson read back from a board file, or null if it isn't usable. */
+function readLesson(raw: unknown): SavedLesson | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const saved = raw as { plan?: unknown; at?: unknown; paused?: unknown };
+  const checked = checkPlan(saved.plan);
+  if (!checked.ok) return null;
+  const at = Math.min(Math.max(Math.trunc(Number(saved.at)) || 1, 1), checked.plan.steps.length);
+  return { plan: checked.plan, at, paused: saved.paused === true };
+}
+
+/** What `handle` needs from the window beyond the canvas. */
+interface Board {
+  name: () => string;
+  names: () => Promise<string[]>;
+  open: (name: string, lesson?: SavedLesson) => Promise<void>;
+  lesson: () => SavedLesson | null;
+  step: (action: LessonMove) => Promise<string>;
+}
+
+/** Elements Flow means by these ids: element ids, or parts of the open lesson. */
+function resolve(api: ExcalidrawImperativeAPI, ids: string[], lesson: SavedLesson | null): { found: Elements; unknown: string[] } {
+  const elements = withoutMarks(api.getSceneElements()) as Elements;
+  const found: Elements = [];
+  const unknown: string[] = [];
+  for (const id of ids) {
+    const direct = elements.filter((element) => element.id === id);
+    const parts = direct.length ? [] : ((lesson && expand(lesson.plan, id)) ?? []);
+    const matched = direct.length ? direct : elements.filter((element) => parts.some((leaf) => element.id === `${LESSON_PREFIX}${leaf}`));
+    if (matched.length) found.push(...matched);
+    else unknown.push(id);
+  }
+  return { found, unknown };
+}
+
+const ADHOC = "adhoc";
+
 /** Carries out one request from Flow (see `ask_whiteboard` in commands.rs). */
-async function handle(api: ExcalidrawImperativeAPI, action: string, rawArguments: string): Promise<string> {
+async function handle(api: ExcalidrawImperativeAPI, board: Board, action: string, rawArguments: string): Promise<string> {
   const args = rawArguments ? JSON.parse(rawArguments) : {};
+  const ids: string[] = Array.isArray(args.ids) ? args.ids.map(String) : [];
   switch (action) {
     case "mermaid": {
       const { elements: skeleton, files } = await parseMermaidToExcalidraw(String(args.mermaid ?? ""));
@@ -113,16 +169,94 @@ async function handle(api: ExcalidrawImperativeAPI, action: string, rawArguments
     case "read":
       return describe(api);
     case "erase": {
-      const ids = new Set<string>(Array.isArray(args.ids) ? args.ids : []);
+      const gone = new Set(ids);
       const all = api.getSceneElements();
       // A shape's label is its own element; it goes with the shape.
-      const kept = all.filter((element) => !ids.has(element.id) && !(element.type === "text" && element.containerId && ids.has(element.containerId)));
+      const kept = all.filter((element) => !gone.has(element.id) && !(element.type === "text" && element.containerId && gone.has(element.containerId)));
       api.updateScene({ elements: kept });
       return `Erased ${all.length - kept.length} elements.`;
     }
     case "clear":
       api.resetScene();
       return "Cleared the whiteboard.";
+    case "boards": {
+      const names = await board.names();
+      return `Open: ${board.name()}. Saved: ${names.join(", ") || "none"}.`;
+    }
+    case "open_board": {
+      const name = String(args.name ?? "").trim();
+      if (!VALID_NAME.test(name)) return BAD_NAME;
+      await board.open(name);
+      return `Opened "${name}".`;
+    }
+    case "highlight": {
+      const others = api.getSceneElements().filter((element) => !(isMark(element) && element.id.includes(ADHOC)));
+      if (ids.length === 0) {
+        api.updateScene({ elements: others, captureUpdate: CaptureUpdateAction.NEVER });
+        return "Cleared the highlight.";
+      }
+      const { found, unknown } = resolve(api, ids, board.lesson());
+      if (unknown.length) return `Nothing on the board has the id ${unknown.join(", ")}. Call read_whiteboard for ids.`;
+      const boxes: Box[] = found.map(({ x, y, width, height }) => ({ x, y, width, height }));
+      const marks = convertTagged(outline(boxes, args.label ? String(args.label).slice(0, 40) : undefined, ADHOC), "flowMark");
+      api.updateScene({ elements: [...others, ...marks], captureUpdate: CaptureUpdateAction.NEVER });
+      api.scrollToContent([...found, ...marks], { fitToContent: false, animate: true });
+      return `Highlighted ${ids.join(", ")}.`;
+    }
+    case "focus": {
+      const { found, unknown } = resolve(api, ids, board.lesson());
+      if (unknown.length) return `Nothing on the board has the id ${unknown.join(", ")}. Call read_whiteboard for ids.`;
+      api.scrollToContent(found, { fitToContent: true, animate: true });
+      return "Moved the view.";
+    }
+    case "update": {
+      const changes: { id: string; text?: unknown; x?: unknown; y?: unknown; backgroundColor?: unknown; strokeColor?: unknown }[] = Array.isArray(args.elements) ? args.elements : [];
+      const all = api.getSceneElements();
+      const missing = changes.filter((change) => !all.some((element) => element.id === change.id)).map((change) => change.id);
+      if (missing.length) return `Nothing on the board has the id ${missing.join(", ")}. Call read_whiteboard for ids.`;
+      const byId = new Map(changes.map((change) => [change.id, change]));
+      let count = 0;
+      const updated = all.map((element) => {
+        // A shape's new text goes to its label, which is its own element.
+        const own = byId.get(element.id);
+        const asLabel = element.type === "text" && element.containerId ? byId.get(element.containerId) : undefined;
+        if (!own && !asLabel) return element;
+        const next: Record<string, unknown> = { ...element, version: element.version + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) };
+        if (own) {
+          count += 1;
+          if (typeof own.x === "number") next.x = own.x;
+          if (typeof own.y === "number") next.y = own.y;
+          if (typeof own.backgroundColor === "string") next.backgroundColor = own.backgroundColor;
+          if (typeof own.strokeColor === "string") next.strokeColor = own.strokeColor;
+        }
+        const text = (own && element.type === "text" ? own.text : asLabel?.text) as unknown;
+        if (typeof text === "string" && element.type === "text") Object.assign(next, { text, originalText: text });
+        // A moved shape takes its label with it.
+        if (asLabel && !own) {
+          const shape = all.find((candidate) => candidate.id === (element as { containerId?: string }).containerId);
+          if (shape && typeof asLabel.x === "number") next.x = element.x + (asLabel.x - shape.x);
+          if (shape && typeof asLabel.y === "number") next.y = element.y + (asLabel.y - shape.y);
+        }
+        return next as typeof element;
+      });
+      api.updateScene({ elements: updated });
+      return `Changed ${count} elements.`;
+    }
+    case "lesson_start": {
+      const checked = checkPlan(args);
+      if (!checked.ok) return `That lesson plan can't be drawn: ${checked.problem} Fix it and send it again.`;
+      const name = boardName(checked.plan.title, await board.names());
+      const lesson: SavedLesson = { plan: checked.plan, at: 1, paused: false };
+      await board.open(name, lesson);
+      void native.learningLessonBoard(name).catch(() => undefined);
+      return `Opened the board "${name}". ${stepReply(lesson)}`;
+    }
+    case "lesson_next":
+      return board.step({ type: "next" });
+    case "lesson_resume":
+      return board.step({ type: "resume" });
+    case "lesson_goto":
+      return board.step({ type: "goto", step: Number(args.step) });
     default:
       throw new Error(`unknown whiteboard action "${action}"`);
   }
@@ -141,12 +275,20 @@ function drawViz(api: ExcalidrawImperativeAPI, frame: Frame | null) {
 /**
  * A shared Excalidraw board: you draw by hand, Flow draws through the tools in
  * voice_agent.rs. Boards are saved by name as files (with their pasted
- * images) and reopen where you left off.
+ * images and any lesson) and reopen where you left off.
  */
 export function Whiteboard() {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const [boards, setBoards] = useState<string[]>([]);
   const [board, setBoard] = useState(() => localStorage.getItem(LAST_BOARD_KEY) ?? "Untitled");
+  const boardRef = useRef(board);
+  // The open board's lesson; the ref is what Flow's requests read.
+  const [lesson, setLessonState] = useState<SavedLesson | null>(null);
+  const lessonRef = useRef<SavedLesson | null>(null);
+  const setLesson = (value: SavedLesson | null) => {
+    lessonRef.current = value;
+    setLessonState(value);
+  };
   // The name being typed for a new board, or null when not naming one.
   const [naming, setNaming] = useState<string | null>(null);
   // False while a board is loading, so the empty canvas isn't saved over it.
@@ -160,40 +302,74 @@ export function Whiteboard() {
     async (name: string) => {
       window.clearTimeout(saveTimer.current);
       if (!api || !loaded.current) return;
-      const elements = api.getSceneElements().filter((element) => !isViz(element));
+      const elements = withoutMarks(api.getSceneElements().filter((element) => !isViz(element)));
       const used = new Set(elements.flatMap((element) => (element.type === "image" && element.fileId ? [element.fileId as string] : [])));
       const files = Object.fromEntries(Object.entries(api.getFiles()).filter(([id]) => used.has(id)));
-      await native.saveWhiteboard(name, JSON.stringify({ elements, files })).catch(() => undefined);
+      const saved = lessonRef.current;
+      await native.saveWhiteboard(name, JSON.stringify({ elements, files, ...(saved ? { lesson: saved } : {}) })).catch(() => undefined);
     },
     [api],
   );
 
-  // Open the chosen board.
-  useEffect(() => {
+  /** Saves the open board, then opens another (a new one is created empty, or with a lesson). */
+  const open = async (name: string, start?: SavedLesson) => {
     if (!api) return;
-    let cancelled = false;
+    if (loaded.current) await save(boardRef.current);
     loaded.current = false;
-    void (async () => {
-      const [names, content] = await Promise.all([native.listWhiteboards(), native.loadWhiteboard(board)]);
-      if (cancelled) return;
-      let scene: { elements?: Elements; files?: Record<string, never> } = {};
-      try {
-        scene = content ? JSON.parse(content) : { elements: JSON.parse(localStorage.getItem(LEGACY_KEY) ?? "[]") };
-      } catch {
-        // An unreadable file opens as an empty board instead of breaking the window.
-      }
-      api.resetScene();
-      if (scene.files) api.addFiles(Object.values(scene.files));
-      api.updateScene({ elements: scene.elements ?? [] });
-      api.scrollToContent(undefined, { fitToContent: true });
-      setBoards(names.includes(board) ? names : [...names, board].sort());
-      localStorage.setItem(LAST_BOARD_KEY, board);
-      loaded.current = true;
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [api, board]);
+    const [names, content] = await Promise.all([native.listWhiteboards(), native.loadWhiteboard(name)]);
+    let scene: { elements?: Elements; files?: Record<string, never>; lesson?: unknown } = {};
+    try {
+      // The pre-files board only ever comes back as the very first one.
+      scene = content ? JSON.parse(content) : names.length === 0 && !start ? { elements: JSON.parse(localStorage.getItem(LEGACY_KEY) ?? "[]") } : {};
+    } catch {
+      // An unreadable file opens as an empty board instead of breaking the window.
+    }
+    api.resetScene();
+    if (scene.files) api.addFiles(Object.values(scene.files));
+    api.updateScene({ elements: scene.elements ?? [] });
+    const saved = start ?? readLesson(scene.lesson);
+    setLesson(saved);
+    if (saved) drawStep(api, saved);
+    api.scrollToContent(undefined, { fitToContent: true });
+    boardRef.current = name;
+    setBoard(name);
+    setBoards(names.includes(name) ? names : [...names, name].sort());
+    localStorage.setItem(LAST_BOARD_KEY, name);
+    loaded.current = true;
+    if (start) await save(name);
+  };
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  /** Moves the lesson and redraws it; the reply is for Flow. */
+  const step = async (action: LessonMove): Promise<string> => {
+    const current = lessonRef.current;
+    if (!api || !current) return NO_LESSON;
+    const moved = move(current, action);
+    setLesson(moved.lesson);
+    if (moved.lesson.at !== current.at) {
+      // Centre on what the step points at, clear of the lesson bar.
+      const marks = drawStep(api, moved.lesson);
+      if (marks.length) api.scrollToContent(marks, { fitToContent: false, animate: true });
+    }
+    await save(boardRef.current);
+    return moved.reply;
+  };
+  const stepRef = useRef(step);
+  stepRef.current = step;
+
+  // Open the last board once the canvas is ready.
+  useEffect(() => {
+    if (api) void openRef.current(boardRef.current);
+  }, [api]);
+
+  // "Open on whiteboard" from the learning window.
+  useEffect(() => {
+    const subscription = events.boardOpen((name) => {
+      if (VALID_NAME.test(name)) void openRef.current(name);
+    });
+    return () => void subscription.then((unlisten) => unlisten());
+  }, []);
 
   // "Show binary search" from Flow or the lab view.
   useEffect(() => {
@@ -228,10 +404,17 @@ export function Whiteboard() {
   // Flow's requests.
   useEffect(() => {
     if (!api) return;
+    const control: Board = {
+      name: () => boardRef.current,
+      names: () => native.listWhiteboards(),
+      open: (name, start) => openRef.current(name, start),
+      lesson: () => lessonRef.current,
+      step: (action) => stepRef.current(action),
+    };
     const subscription = events.whiteboardRequest(async ({ id, action, arguments: rawArguments }) => {
       let text: string;
       try {
-        text = await handle(api, action, rawArguments);
+        text = await handle(api, control, action, rawArguments);
       } catch (cause) {
         text = `That could not be drawn (${cause instanceof Error ? cause.message : String(cause)}). Fix it and try again.`;
       }
@@ -240,9 +423,15 @@ export function Whiteboard() {
     return () => void subscription.then((unlisten) => unlisten());
   }, [api]);
 
-  const switchTo = async (name: string) => {
-    await save(board);
-    setBoard(name);
+  /** The lesson bar: moves the drawing, and tells Flow when a call is live. */
+  const barMove = (action: LessonMove) => {
+    const before = lessonRef.current?.at;
+    void step(action).then(() => {
+      const after = lessonRef.current;
+      if (!after) return;
+      const event = action.type === "pause" ? "paused" : action.type === "unpause" ? "resumed" : after.at !== before ? "moved" : null;
+      if (event) void native.lessonBar(event, after.at, after.plan.steps.length).catch(() => undefined);
+    });
   };
 
   return (
@@ -252,7 +441,7 @@ export function Whiteboard() {
         theme={window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark"}
         onChange={() => {
           window.clearTimeout(saveTimer.current);
-          saveTimer.current = window.setTimeout(() => void save(board), 800);
+          saveTimer.current = window.setTimeout(() => void save(boardRef.current), 800);
         }}
         renderTopRightUI={() => (
           <div className="whiteboard-boards">
@@ -268,7 +457,7 @@ export function Whiteboard() {
                 >
                   Binary search
                 </button>
-                <select aria-label="Whiteboard" title="Saved whiteboards" value={board} onChange={(event) => void switchTo(event.target.value)}>
+                <select aria-label="Whiteboard" title="Saved whiteboards" value={board} onChange={(event) => void open(event.target.value)}>
                   {boards.map((name) => (
                     <option key={name}>{name}</option>
                   ))}
@@ -288,7 +477,7 @@ export function Whiteboard() {
                 onKeyDown={(event) => {
                   if (event.key === "Escape") setNaming(null);
                   if (event.key === "Enter" && VALID_NAME.test(naming.trim())) {
-                    void switchTo(naming.trim());
+                    void open(naming.trim());
                     setNaming(null);
                   }
                 }}
@@ -298,6 +487,7 @@ export function Whiteboard() {
         )}
       />
       {viz && <BinarySearchPanel key={viz.key} initial={viz} draw={draw} trace={trace} onClose={closeViz} />}
+      {lesson && <LessonBar lesson={lesson} onMove={barMove} />}
     </div>
   );
 }

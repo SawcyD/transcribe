@@ -19,7 +19,7 @@ const SOLUTION: &str = include_str!("../labs/binary-search/solution/search.py");
 pub const README: &str = include_str!("../labs/binary-search/README.md");
 const CONTENT: &str = include_str!("../labs/binary-search/lab.json");
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Content {
     pub title: String,
     pub task: String,
@@ -27,9 +27,12 @@ pub struct Content {
     pub steps: Vec<StepContent>,
     pub feedback: BTreeMap<String, String>,
     pub hidden_improvement: String,
+    /// True for a lab Flow wrote: its wording can't assume binary search.
+    #[serde(skip)]
+    pub generated: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct StepContent {
     pub title: String,
     pub tests: Vec<String>,
@@ -44,6 +47,39 @@ pub fn content() -> &'static Content {
     PARSED.get_or_init(|| serde_json::from_str(CONTENT).expect("lab.json is checked by tests"))
 }
 
+/// What guides any lab: the authored content for the built-in one, or the
+/// steps and hints saved with a lab Flow wrote (see labs.rs `guide`), so
+/// every lab gets the same checklist, Check step, Hint and Submit lab.
+pub fn content_for(lab: &Lab) -> Content {
+    if lab.builtin == BUILTIN {
+        return content().clone();
+    }
+    let steps = lab
+        .guide
+        .iter()
+        .map(|step| StepContent {
+            title: step.title.clone(),
+            tests: step.tests.clone(),
+            hints: if step.hints.is_empty() {
+                vec![format!("Open test_visible.py and read {}: it shows the exact call and the result it expects.", step.tests.first().map_or("the failing test", String::as_str))]
+            } else {
+                step.hints.clone()
+            },
+            strength: format!("\"{}\" works.", step.title),
+            improvement: format!("Get \"{}\" passing; Check step shows what it expects.", step.title),
+        })
+        .collect();
+    Content {
+        title: lab.title.clone(),
+        task: lab.task.clone(),
+        story: lab.story.clone(),
+        steps,
+        feedback: BTreeMap::new(),
+        hidden_improvement: "Every visible test passes, but a hidden edge case doesn't. Think about empty input, the first and last items, and values that aren't there.".into(),
+        generated: true,
+    }
+}
+
 /// The lab as files, in the shape v3 labs are written and verified.
 pub fn new_lab() -> NewLab {
     let content = content();
@@ -55,6 +91,7 @@ pub fn new_lab() -> NewLab {
         visible_tests: VISIBLE.into(),
         hidden_tests: HIDDEN.into(),
         solution: vec![LabFile { name: "search.py".into(), content: SOLUTION.into() }],
+        steps: Vec::new(),
     }
 }
 
@@ -70,12 +107,17 @@ fn current(progress: &[bool]) -> Option<usize> {
 }
 
 const LOOP_FEEDBACK: &str = "The tests were stopped: your loop never ended. Make sure low or high moves every time round, so the range keeps shrinking.";
+const GENERATED_LOOP_FEEDBACK: &str = "The tests were stopped: a loop never ended. Check that every loop gets closer to finishing each time round.";
+
+fn loop_feedback(content: &Content) -> &'static str {
+    if content.generated { GENERATED_LOOP_FEEDBACK } else { LOOP_FEEDBACK }
+}
 
 /// What the tutor says after Check step: the authored explanation of the
 /// current step's first failing test, plus that test's own message.
 pub fn check_feedback(content: &Content, run: &LabRun, progress: &[bool]) -> String {
     if run.timed_out {
-        return LOOP_FEEDBACK.into();
+        return loop_feedback(content).into();
     }
     if run.total == 0 {
         let why = run.output.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("it stopped before any test ran");
@@ -85,7 +127,7 @@ pub fn check_feedback(content: &Content, run: &LabRun, progress: &[bool]) -> Str
     // test module couldn't load: a syntax or import error in search.py.
     let known = |name: &String| content.steps.iter().any(|step| step.tests.contains(name));
     if let Some(broken) = run.tests.iter().find(|test| !test.passed && !known(&test.name)) {
-        let why = if broken.message.is_empty() { "the tests couldn't load search.py" } else { broken.message.as_str() };
+        let why = if broken.message.is_empty() { "the tests couldn't load your code" } else { broken.message.as_str() };
         return format!("Your code didn't run: {why}");
     }
     let Some(step) = current(progress) else {
@@ -105,6 +147,9 @@ pub fn check_feedback(content: &Content, run: &LabRun, progress: &[bool]) -> Str
 pub fn next_hint(content: &Content, lab: &mut Lab) -> String {
     lab.progress.resize(content.steps.len(), false);
     lab.hint_level.resize(content.steps.len(), 0);
+    if content.steps.is_empty() {
+        return "Use Check step first, so I can see where you are.".into();
+    }
     let Some(step) = current(&lab.progress) else {
         return "Every step passes. Submit the lab when you're ready.".into();
     };
@@ -127,13 +172,13 @@ pub fn submission(content: &Content, run: &LabRun, at: &str) -> Submission {
         .rposition(|step| *step)
         .map_or_else(|| "You've made a start: the function runs and the tests can call it.".to_owned(), |step| content.steps[step].strength.clone());
     let improvement = if run.timed_out {
-        LOOP_FEEDBACK.to_owned()
+        loop_feedback(content).to_owned()
     } else if let Some(step) = current(&done) {
         content.steps[step].improvement.clone()
     } else if run.passed < run.total {
         content.hidden_improvement.clone()
     } else {
-        "Nothing to fix. Next, try explaining out loud why your loop always ends.".to_owned()
+        if content.generated { "Nothing to fix. Next, try explaining out loud how your solution works." } else { "Nothing to fix. Next, try explaining out loud why your loop always ends." }.to_owned()
     };
     Submission { at: at.to_owned(), score: crate::labs::percent(run), passed: run.passed, total: run.total, strength, improvement }
 }
@@ -176,7 +221,7 @@ pub struct LabView {
 }
 
 pub fn view(lab: &Lab) -> LabView {
-    let content = content();
+    let content = &content_for(lab);
     let mut done = lab.progress.clone();
     done.resize(content.steps.len(), false);
     LabView {
@@ -200,7 +245,7 @@ fn locate(learning: &crate::learning::Learning, id: &str) -> Option<(usize, usiz
     })
 }
 
-/// The built-in lab whose folder is `folder`, if any (paths compared after
+/// The saved lab whose folder is `folder`, if any (paths compared after
 /// resolving them, so the extension can't name anything else).
 pub fn lab_for_folder(learning: &crate::learning::Learning, folder: &std::path::Path) -> Option<Lab> {
     let wanted = folder.canonicalize().ok()?;
@@ -209,7 +254,7 @@ pub fn lab_for_folder(learning: &crate::learning::Learning, folder: &std::path::
         .iter()
         .flat_map(|topic| &topic.steps)
         .flat_map(|step| &step.labs)
-        .find(|lab| lab.builtin == BUILTIN && std::path::Path::new(&lab.folder).canonicalize().is_ok_and(|path| path == wanted))
+        .find(|lab| std::path::Path::new(&lab.folder).canonicalize().is_ok_and(|path| path == wanted))
         .cloned()
 }
 
@@ -321,10 +366,10 @@ pub async fn start(app: &tauri::AppHandle) -> Result<LabView, String> {
     Ok(view(&lab))
 }
 
-/// Check step, Hint or Submit lab on a built-in lab. One at a time.
+/// Check step, Hint or Submit lab on any saved lab. One at a time.
 pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<LabView, String> {
     let _guard = ACTIONS.lock().await;
-    let lab = crate::learning::read(app).ok().and_then(|learning| find_lab(&learning, id)).filter(|lab| lab.builtin == BUILTIN).ok_or("That lab isn't open in Flow any more.")?;
+    let lab = crate::learning::read(app).ok().and_then(|learning| find_lab(&learning, id)).ok_or("That lab isn't open in Flow any more.")?;
     let now = chrono::Local::now().to_rfc3339();
     let run = match action {
         Action::Hint => None,
@@ -342,7 +387,13 @@ pub async fn act(app: &tauri::AppHandle, id: &str, action: Action) -> Result<Lab
     let updated = crate::learning::update(app, |learning| {
         let (t, s, l) = locate(learning, id).ok_or("That lab isn't open in Flow any more.")?;
         let lab = &mut learning.topics[t].steps[s].labs[l];
-        let content = content();
+        // A lab from before labs had guides: one step per visible test.
+        if lab.builtin.is_empty() && lab.guide.is_empty() {
+            if let Some(run) = &run {
+                lab.guide = crate::labs::guide_from_tests(run.tests.iter().map(|test| test.name.clone()).collect());
+            }
+        }
+        let content = &content_for(lab);
         match (action, run) {
             (Action::Hint, _) => lab.feedback = next_hint(content, lab),
             (Action::Check, Some(run)) => {
@@ -507,16 +558,16 @@ pub fn strip_graded(run: &mut LabRun) {
 }
 
 /// What Flow knows about the binary search lab, for its prompt.
-pub const PROMPT: &str = "There's a built-in binary search lab with a Flow Lab panel in VS Code and a visualizer on the whiteboard. When the user wants to practise binary search or start the binary search lab, call start_binary_search_lab. While they work: \"give me a hint\" calls lab_hint; \"check this step\", \"check my code\" or \"what's wrong\" calls check_lab_step; \"I'm done with my lab\" or \"submit\" calls submit_lab. Say the result in a sentence or two and never give the solution code. To show how binary search works, or to replay their own code, call show_binary_search.";
+pub const PROMPT: &str = "Every lab, yours or the built-in one, has a Flow Lab panel in VS Code with a step checklist, and the same three actions by voice. While the user works: \"give me a hint\" calls lab_hint; \"check this step\", \"check my code\", \"what's wrong\" or a question about a failing test calls check_lab_step; \"I'm done with my lab\" or \"submit\" calls submit_lab. Say the result in a sentence or two, explain a failure in plain words, and never give the solution code unless they ask for the whole fix on a lab you wrote. There's also a built-in binary search lab with a visualizer on the whiteboard: when the user wants to practise binary search or start the binary search lab, call start_binary_search_lab; to show how binary search works, or to replay their own code, call show_binary_search.";
 
 /// The binary search lab's tools for the agent's function list.
 pub fn tools() -> Vec<serde_json::Value> {
     let empty = serde_json::json!({ "type": "object", "properties": {} });
     vec![
         serde_json::json!({ "name": "start_binary_search_lab", "description": "Open the built-in binary search lab (resuming it if started) in VS Code and the learning window.", "parameters": empty }),
-        serde_json::json!({ "name": "lab_hint", "description": "Get the next hint for the current step of the binary search lab.", "parameters": empty }),
-        serde_json::json!({ "name": "check_lab_step", "description": "Run the binary search lab's visible tests on the user's code and get the tutor feedback for the current step.", "parameters": empty }),
-        serde_json::json!({ "name": "submit_lab", "description": "Submit the binary search lab: all tests, a score, one strength and one next improvement.", "parameters": empty }),
+        serde_json::json!({ "name": "lab_hint", "description": "Get the next hint for the current step of the lab the user is working on.", "parameters": empty }),
+        serde_json::json!({ "name": "check_lab_step", "description": "Run the current lab's visible tests on the user's code and get the tutor feedback for the current step, to explain an error or a failing test.", "parameters": empty }),
+        serde_json::json!({ "name": "submit_lab", "description": "Submit the current lab: visible and hidden tests, a score saved on the step, one strength and one next improvement.", "parameters": empty }),
         serde_json::json!({
             "name": "show_binary_search",
             "description": "Open the binary search visualizer on the whiteboard, as a worked example or replaying the user's own code.",
@@ -541,7 +592,27 @@ fn spoken(view: &LabView, action: Action) -> String {
             let counts = view.last_check.as_ref().map(|check| format!("{}/{} visible tests pass, ", check.passed, check.total)).unwrap_or_default();
             format!("{counts}{done} of {} steps done.\n{}", view.steps.len(), crate::resume::as_reference("the lab's check feedback, which quotes the user's test output", &view.feedback))
         }
-        Action::Submit => crate::resume::as_reference("the lab's submission result", &view.feedback),
+        Action::Submit => {
+            let verdict = match &view.submission {
+                Some(submitted) if submitted.score >= crate::learning::PASS_PERCENT => "The step is passed. ",
+                Some(_) => "Not passed yet (75% needed). ",
+                None => "",
+            };
+            format!("{verdict}{} Don't reveal the hidden tests.", crate::resume::as_reference("the lab's submission result", &view.feedback))
+        }
+    }
+}
+
+/// Check step, Hint or Submit lab on the lab the user is working on, as
+/// words for the call.
+pub async fn act_spoken(app: &tauri::AppHandle, action: Action) -> String {
+    let lab = crate::learning::read(app).ok().and_then(|learning| crate::labs::open_lab(&learning));
+    match lab {
+        None => "There's no lab yet. Build one with create_lab, or call start_binary_search_lab.".into(),
+        Some((_, _, lab)) => match act(app, &lab.id, action).await {
+            Ok(view) => spoken(&view, action),
+            Err(problem) => problem,
+        },
     }
 }
 
@@ -568,14 +639,7 @@ pub async fn run(app: &tauri::AppHandle, name: &str, arguments: &serde_json::Val
         "submit_lab" => Action::Submit,
         _ => return None,
     };
-    let lab = crate::learning::read(app).ok().and_then(|learning| open_builtin(&learning));
-    Some(match lab {
-        None => "The binary search lab hasn't been started. Call start_binary_search_lab.".into(),
-        Some(lab) => match act(app, &lab.id, action).await {
-            Ok(view) => spoken(&view, action),
-            Err(problem) => problem,
-        },
-    })
+    Some(act_spoken(app, action).await)
 }
 
 #[cfg(test)]
@@ -671,6 +735,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(open_builtin(&learning).map(|lab| lab.id), Some("kept".into()), "a lab whose folder is gone isn't the open one");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_lab_flow_wrote_gets_the_same_checklist_hints_and_submission() {
+        let step = |title: &str, test: &str, hints: &[&str]| crate::labs::GuideStep { title: title.into(), tests: vec![test.into()], hints: hints.iter().map(|hint| (*hint).to_owned()).collect() };
+        let mut lab = Lab { id: "g1".into(), title: "Fix the customer search".into(), task: "Ignore case.".into(), guide: vec![step("Exact match", "test_exact", &[]), step("Ignore case", "test_case", &["Compare lowercased names."])], ..Lab::default() };
+        let content = content_for(&lab);
+        assert!(content.generated && content.steps.len() == 2);
+        let checked = run(&[("test_exact", true), ("test_case", false)]);
+        lab.progress = progress(&content, &checked.tests);
+        assert_eq!(lab.progress, [true, false]);
+        let feedback = check_feedback(&content, &checked, &lab.progress);
+        assert!(feedback.contains("test_case is failing.") && feedback.contains("AssertionError: test_case failed"), "{feedback}");
+        assert_eq!(next_hint(&content, &mut lab), "Compare lowercased names.");
+        assert!(next_hint(&content, &mut lab).contains("That's all the hints"));
+        // A step Flow gave no hints still has one, pointing at its test.
+        let mut fresh = Lab { guide: lab.guide.clone(), progress: vec![false, false], ..Lab::default() };
+        assert!(next_hint(&content, &mut fresh).contains("test_exact"));
+        let submitted = submission(&content, &checked, "t");
+        assert_eq!(submitted.strength, "\"Exact match\" works.");
+        assert!(submitted.improvement.contains("Ignore case") && !submitted.improvement.contains("low or high"));
+        let looping = LabRun { timed_out: true, ..LabRun::default() };
+        assert!(!check_feedback(&content, &looping, &[false, false]).contains("low or high"), "no binary search wording on other labs");
+        let shown = view(&lab);
+        assert_eq!((shown.title.as_str(), shown.steps.len(), shown.current), ("Fix the customer search", 2, Some(2)));
+        // A lab from before guides: nothing to show until the first check.
+        let old = Lab { title: "Old".into(), ..Lab::default() };
+        assert!(view(&old).steps.is_empty());
+        assert!(next_hint(&content_for(&old), &mut old.clone()).contains("Check step first"));
+        assert_eq!(crate::labs::guide_from_tests(vec!["test_exact".into()])[0].title, "Exact");
+    }
+
+    #[test]
+    fn any_saved_labs_folder_is_a_lab_for_the_panel() {
+        let folder = std::env::temp_dir().join(format!("voiceflow-any-lab-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let learning = crate::learning::Learning {
+            topics: vec![crate::learning::Topic { steps: vec![crate::learning::Step { labs: vec![Lab { id: "g1".into(), folder: folder.display().to_string(), ..Lab::default() }], ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(lab_for_folder(&learning, &folder).map(|lab| lab.id), Some("g1".into()));
+        assert!(lab_for_folder(&learning, &std::env::temp_dir()).is_none(), "only a saved lab's own folder");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
