@@ -29,6 +29,14 @@ score is still there next time.
   picture on the whiteboard (existing `add_image_to_whiteboard`). A quick
   check question after an explanation is spoken, not a separate quiz screen.
 
+## Interactive learning whiteboard
+
+Build interactive visualizations into Flow's existing Excalidraw-based whiteboard for lessons and coding labs. Learners can explore a worked example or replay a trace from their own lab code on the same canvas they use to sketch and take notes.
+
+Start with binary search. Let the learner change the sorted array and target, then step forward or backward, play, pause, and reset. At each step, highlight `low`, `mid`, and `high`, show the comparison, and indicate which half the search discards. Show the final index or that the target was absent.
+
+When replaying the learner's code, use its actual trace from the lab runner so the board can show where a wrong update or stopping condition changes the result. Label worked examples and code replays so the learner knows whose behavior they are seeing. Run learner code within the lab's execution boundary and render the resulting trace in the whiteboard.
+
 ## Non-goals (later versions, agreed order)
 
 - v2 (B): course-style stages per step: lesson, then a multiple-choice and
