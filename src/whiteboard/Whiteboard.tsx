@@ -312,7 +312,7 @@ export function Whiteboard() {
   );
 
   /** Saves the open board, then opens another (a new one is created empty, or with a lesson). */
-  const open = async (name: string, start?: SavedLesson) => {
+  const openNow = async (name: string, start?: SavedLesson) => {
     if (!api) return;
     if (loaded.current) await save(boardRef.current);
     loaded.current = false;
@@ -337,6 +337,15 @@ export function Whiteboard() {
     localStorage.setItem(LAST_BOARD_KEY, name);
     loaded.current = true;
     if (start) await save(name);
+  };
+  // One open at a time: the restore of the last board on load and a lesson
+  // from Flow can arrive together, and interleaved they left the canvas
+  // showing one board while the app thought another was open.
+  const opening = useRef<Promise<void>>(Promise.resolve());
+  const open = (name: string, start?: SavedLesson): Promise<void> => {
+    const run = opening.current.then(() => openNow(name, start));
+    opening.current = run.catch(() => undefined);
+    return run;
   };
   const openRef = useRef(open);
   openRef.current = open;
