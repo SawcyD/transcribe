@@ -3,7 +3,7 @@
 //! needs: list and open boards, highlight, change and focus. Every tool is
 //! forwarded through `commands::ask_whiteboard`; the window does the work.
 
-pub const PROMPT: &str = "You can teach on the whiteboard. When the user asks to be taught or shown a concept that has a shape (arrays, pointers, windows, trees, lists, stacks, tables, a process), call start_whiteboard_lesson once with the whole lesson: 1 to 6 blocks and 3 to 12 steps, each step one clear point with what to show, highlight, dim or tag. Use small concrete values. It opens its own board; you never send positions. Then teach like a teacher at a board: say the step in your own words in two or three sentences, and call lesson_next straight away; never ask whether to continue. When a step comes with a question, ask it and wait for the answer before lesson_next. When the user interrupts, answer them, using highlight_on_whiteboard to point at a part if it helps, then call lesson_resume and continue from the step it returns, never from memory. A message that starts \"From the whiteboard:\" is the user pressing the lesson bar: do what it says. If the plan comes back with a problem, fix it and send it again. For a topic with no shape, teach it in words instead. Outside lessons: list_whiteboards shows saved boards, open_whiteboard with a name opens or creates one, update_whiteboard changes or moves things you drew, focus_whiteboard moves the view. You cannot delete or rename boards.";
+pub const PROMPT: &str = "You can teach on the whiteboard. When the user asks to be taught or shown a concept that has a shape (arrays, pointers, windows, trees, graphs, lists, stacks, tables, a process), call start_whiteboard_lesson once with the whole lesson: 1 to 6 blocks and 3 to 12 steps, each step one clear point with what to show, highlight, dim, tag or set (change a value, like a swap or a distance). Use small concrete values. It opens its own board; you never send positions. Then teach like a teacher at a board: say the step in your own words in two or three sentences, and call lesson_next straight away; never ask whether to continue. When a step comes with a question, ask it and wait for the answer before lesson_next. When the user interrupts, answer them, using highlight_on_whiteboard to point at a part if it helps, then call lesson_resume and continue from the step it returns, never from memory. A message that starts \"From the whiteboard:\" is the user pressing the lesson bar: do what it says. If the plan comes back with a problem, fix it and send it again. For a topic with no shape, teach it in words instead. Outside lessons: list_whiteboards shows saved boards, open_whiteboard with a name opens or creates one, update_whiteboard changes or moves things you drew, focus_whiteboard moves the view. You cannot delete or rename boards.";
 
 /// Tool name to the whiteboard window's action (see `handle` in Whiteboard.tsx).
 const ACTIONS: [(&str, &str); 8] = [
@@ -31,17 +31,19 @@ pub fn tools() -> Vec<serde_json::Value> {
                     "title": { "type": "string", "description": "Short, like: Sliding window" },
                     "blocks": {
                         "type": "array",
-                        "description": "1 to 6 things to draw. Ids are short, with no dots or spaces. array: values (1 to 16). tree: root, each node { id, label, left?, right? } or { id, label, children: [...] }, up to 31 nodes. chain: items (1 to 10), for linked lists, stacks and processes. table: columns (up to 6) and rows (up to 8), each row one cell per column. note: text.",
+                        "description": "1 to 6 things to draw. Ids are short, with no dots or spaces. array: values (1 to 16). tree: root, each node { id, label, left?, right? } or { id, label, children: [...] }, up to 31 nodes. chain: items (1 to 10), for linked lists, stacks and processes. graph: nodes [{ id, label? }] (1 to 12) and edges [{ from, to, directed? }] (up to 24), laid out in a circle; an edge is the part from>to. table: columns (up to 6) and rows (up to 8), each row one cell per column. note: text.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string" },
-                                "type": { "type": "string", "enum": ["array", "tree", "chain", "table", "note"] },
+                                "type": { "type": "string", "enum": ["array", "tree", "chain", "table", "graph", "note"] },
                                 "title": { "type": "string" },
                                 "values": { "type": "array", "items": { "type": "string" }, "description": "Numbers can be sent as text" },
                                 "root": { "type": "object" },
                                 "items": { "type": "array", "items": { "type": "string" } },
                                 "arrows": { "type": "boolean", "description": "chain only; false for a stack drawn without arrows" },
+                                "nodes": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "label": { "type": "string" } }, "required": ["id"] } },
+                                "edges": { "type": "array", "items": { "type": "object", "properties": { "from": { "type": "string" }, "to": { "type": "string" }, "directed": { "type": "boolean" } }, "required": ["from", "to"] } },
                                 "columns": { "type": "array", "items": { "type": "string" } },
                                 "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                                 "text": { "type": "string" }
@@ -51,7 +53,7 @@ pub fn tools() -> Vec<serde_json::Value> {
                     },
                     "steps": {
                         "type": "array",
-                        "description": "3 to 12 steps in order. A part is a block id (all of it), an array cell nums.3, a run of cells nums.2-4 (one outline: a window), a tree node's id, a chain item list.1, a table row t.1 or cell t.1.0. Parts named in any show are hidden until that step.",
+                        "description": "3 to 12 steps in order. A part is a block id (all of it), an array cell nums.3, a run of cells nums.2-4 (one outline: a window), a tree or graph node's id, a graph edge a>b, a chain item list.1, a table row t.1 or cell t.1.0. Parts named in any show are hidden until that step.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -59,6 +61,7 @@ pub fn tools() -> Vec<serde_json::Value> {
                                 "show": parts("Parts that appear at this step and stay"),
                                 "highlight": parts("Parts outlined during this step only; each entry gets one outline"),
                                 "dim": parts("Parts greyed from this step on, like ruled-out halves"),
+                                "set": { "type": "array", "description": "Change one part's text from this step on, like a swap in a sort or a distance updating; one cell, item or node per entry, up to 40 characters", "items": { "type": "object", "properties": { "part": { "type": "string" }, "text": { "type": "string" } }, "required": ["part", "text"] } },
                                 "tags": { "type": "array", "description": "Pointer labels for this step only, like left and right", "items": { "type": "object", "properties": { "part": { "type": "string" }, "text": { "type": "string", "description": "1 to 24 characters" } }, "required": ["part", "text"] } },
                                 "check": { "type": "string", "description": "A quick question to ask and wait on before going on; every few steps" }
                             },
@@ -121,6 +124,11 @@ mod tests {
         let names: Vec<String> = tools().iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect();
         assert_eq!(names, ["start_whiteboard_lesson", "lesson_next", "lesson_resume", "lesson_goto", "list_whiteboards", "highlight_on_whiteboard", "update_whiteboard", "focus_whiteboard"]);
         assert_eq!(tools()[0]["parameters"]["required"], serde_json::json!(["title", "blocks", "steps"]));
+        let schema = tools()[0]["parameters"].to_string();
+        for word in ["graph", "nodes", "edges", "directed", "\"set\""] {
+            assert!(schema.contains(word), "the lesson schema should offer {word}");
+        }
+        assert!(PROMPT.contains("graph") && PROMPT.contains("set"));
         for word in ["start_whiteboard_lesson", "lesson_next", "lesson_resume", "never from memory", "From the whiteboard:"] {
             assert!(PROMPT.contains(word), "{word}");
         }

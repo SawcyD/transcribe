@@ -132,3 +132,83 @@ describe("the board at each step", () => {
     expect(cell(3).backgroundColor).toBe("#e9ecef");
   });
 });
+
+describe("graphs and changing values", () => {
+  const graphPlan = () => {
+    const checked = checkPlan({
+      title: "BFS",
+      blocks: [
+        { id: "g", type: "graph", nodes: [{ id: "a" }, { id: "b", label: "B" }, { id: "c" }, { id: "d" }], edges: [{ from: "a", to: "b" }, { from: "a", to: "c", directed: true }, { from: "b", to: "d" }] },
+        { id: "nums", type: "array", values: [3, 1, 2] },
+      ],
+      steps: [
+        { say: "Start at a.", highlight: ["a"] },
+        { say: "Visit its neighbours.", highlight: ["a>b", "a>c"], dim: ["a"] },
+        { say: "Swap the first two.", set: [{ part: "nums.0", text: "1" }, { part: "nums.1", text: "3" }] },
+      ],
+    });
+    if (!checked.ok) throw new Error(checked.problem);
+    return checked.plan;
+  };
+
+  it("accepts graphs: nodes and edges are parts, edges show with their ends", () => {
+    const p = graphPlan();
+    expect(expand(p, "g")).toEqual(["a", "b", "c", "d", "a>b", "a>c", "b>d"]);
+    expect(expand(p, "a>b")).toEqual(["a>b"]);
+    expect(expand(p, "b>a")).toBeNull();
+    expect(stateAt(p, 1).visible.has("a>b")).toBe(true);
+  });
+
+  it("explains graph problems", () => {
+    const bad = (change: (p: any) => void) => {
+      const copy: any = { title: "x", blocks: [{ id: "g", type: "graph", nodes: [{ id: "a" }, { id: "b" }], edges: [{ from: "a", to: "b" }] }], steps: [{ say: "a" }, { say: "b" }, { say: "c" }] };
+      change(copy);
+      const r = checkPlan(copy);
+      return r.ok ? "" : r.problem;
+    };
+    expect(bad((p) => (p.blocks[0].edges = [{ from: "a", to: "z" }]))).toContain("z");
+    expect(bad((p) => (p.blocks[0].nodes[0].id = "a>b"))).toContain("a>b");
+    expect(bad((p) => (p.blocks[0].nodes = []))).toContain("1 to 12");
+    expect(bad((p) => (p.blocks[0].edges = Array(25).fill({ from: "a", to: "b" })))).toContain("24");
+    expect(bad((p) => (p.blocks[0].edges = [{ from: "a", to: "b" }, { from: "a", to: "b" }]))).toContain("twice");
+    expect(bad((p) => (p.blocks[0].edges = [{ from: "a", to: "a" }]))).toContain("itself");
+  });
+
+  it("changes a value from a step on, and a later step goes back", () => {
+    const p = graphPlan();
+    expect(stateAt(p, 2).texts.size).toBe(0);
+    expect(stateAt(p, 3).texts.get("nums.0")).toBe("1");
+    expect(stateAt(p, 3).texts.get("nums.1")).toBe("3");
+    const cell = (n: number, leaf: string) => (sceneAt(p, n).shapes.find((shape) => shape.id === `lesson-${leaf}`) as { label?: { text: string } }).label?.text;
+    expect(cell(2, "nums.0")).toBe("3");
+    expect(cell(3, "nums.0")).toBe("1");
+    expect(cell(3, "nums.1")).toBe("3");
+  });
+
+  it("rejects set on something that isn't one part or has too much text", () => {
+    const bad = (set: unknown) => {
+      const r = checkPlan({ title: "x", blocks: [{ id: "nums", type: "array", values: [1, 2] }], steps: [{ say: "a", set }, { say: "b" }, { say: "c" }] });
+      return r.ok ? "" : r.problem;
+    };
+    expect(bad([{ part: "nums", text: "1" }])).toContain("one part");
+    expect(bad([{ part: "nums.0", text: "x".repeat(41) }])).toContain("40");
+    expect(bad([{ part: "nums.9", text: "1" }])).toContain("nums.9");
+    expect(bad("nope")).toContain("set");
+  });
+
+  it("draws a laid-out graph, edges as lines, a highlighted edge as a thick accent line", () => {
+    const p = graphPlan();
+    const nodes = ["a", "b", "c", "d"].map((id) => layout(p).get(id)!);
+    nodes.forEach((box, i) => nodes.slice(i + 1).forEach((other) => expect(Math.hypot(box.x - other.x, box.y - other.y)).toBeGreaterThan(70)));
+    const one = sceneAt(p, 1);
+    expect(one.shapes.filter((s) => String(s.id).startsWith("lesson-") && (s as { type: string }).type === "line" || (s as { type: string }).type === "arrow").length).toBe(3);
+    expect(one.shapes.find((s) => s.id === "lesson-a>c")).toMatchObject({ type: "arrow" });
+    expect(one.shapes.find((s) => s.id === "lesson-a>b")).toMatchObject({ type: "line" });
+    expect(one.marks.filter((m) => String(m.id).startsWith("flowmark-outline-"))).toHaveLength(1); // node a
+    const two = sceneAt(p, 2);
+    const lines = two.marks.filter((m) => String(m.id).startsWith("flowmark-edge-"));
+    expect(lines).toHaveLength(2);
+    expect(lines.every((m) => (m as { strokeWidth?: number }).strokeWidth === 6)).toBe(true);
+    expect(two.marks.filter((m) => String(m.id).startsWith("flowmark-outline-"))).toHaveLength(0);
+  });
+});

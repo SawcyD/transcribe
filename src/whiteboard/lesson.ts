@@ -14,6 +14,9 @@ const MAX_CHAIN = 10;
 const MAX_COLUMNS = 6;
 const MAX_ROWS = 8;
 const MAX_NODES = 31;
+const MAX_GRAPH_NODES = 12;
+const MAX_GRAPH_EDGES = 24;
+const MAX_SET = 40;
 const MAX_TAG = 24;
 const MAX_SAY = 300;
 const MAX_CHECK = 200;
@@ -31,7 +34,20 @@ export type Block =
   | { id: string; type: "tree"; root: TreeNode; title?: string }
   | { id: string; type: "chain"; items: string[]; arrows?: boolean; title?: string }
   | { id: string; type: "table"; columns: string[]; rows: string[][]; title?: string }
+  | { id: string; type: "graph"; nodes: GraphNode[]; edges: GraphEdge[]; title?: string }
   | { id: string; type: "note"; text: string };
+
+export interface GraphNode {
+  id: string;
+  label?: string;
+}
+
+/** An edge is the part `from>to`. */
+export interface GraphEdge {
+  from: string;
+  to: string;
+  directed?: boolean;
+}
 
 export interface LessonStep {
   /** One sentence: the point of this step. */
@@ -42,6 +58,8 @@ export interface LessonStep {
   highlight?: string[];
   /** Parts greyed from this step on. */
   dim?: string[];
+  /** Changes one part's text from this step on (a swap, a distance updating). */
+  set?: { part: string; text: string }[];
   /** Pointer labels during this step, like "left". */
   tags?: { part: string; text: string }[];
   /** A question to ask and wait on before going on. */
@@ -74,10 +92,14 @@ function leaves(block: Block): string[] {
       return block.rows.flatMap((row, r) => row.map((_, c) => `${block.id}.${r}.${c}`));
     case "tree":
       return nodesOf(block.root).map((node) => node.id);
+    case "graph":
+      return [...block.nodes.map((node) => node.id), ...block.edges.map(edgeId)];
     case "note":
       return [block.id];
   }
 }
+
+export const edgeId = (edge: GraphEdge) => `${edge.from}>${edge.to}`;
 
 /** Leaf part ids a part stands for, or null if it names nothing. */
 export function expand(plan: LessonPlan, part: string): string[] | null {
@@ -106,7 +128,7 @@ type Raw = Record<string, unknown>;
 
 const isObject = (value: unknown): value is Raw => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown, most = 200): string => (typeof value === "string" || typeof value === "number" ? String(value).trim().slice(0, most) : "");
-const idOk = (id: string) => id.length > 0 && id.length <= 40 && !/[.\s]/.test(id);
+const idOk = (id: string) => id.length > 0 && id.length <= 40 && !/[.\s>]/.test(id);
 
 /** A problem with the plan, as a sentence. */
 class Problem extends Error {}
@@ -161,17 +183,41 @@ function readBlock(raw: unknown, seen: Set<string>): Block {
       if (seen.size - before > MAX_NODES) throw new Problem(`The tree ${id} has more than ${MAX_NODES} nodes; keep it small.`);
       return { id, type: "tree", root, title };
     }
+    case "graph": {
+      if (!Array.isArray(raw.nodes) || raw.nodes.length === 0 || raw.nodes.length > MAX_GRAPH_NODES) throw new Problem(`The graph ${id} needs 1 to ${MAX_GRAPH_NODES} nodes.`);
+      const nodes = raw.nodes.map((node): GraphNode => {
+        if (!isObject(node)) throw new Problem(`Every node of ${id} needs an id.`);
+        const nodeId = text(node.id);
+        if (!idOk(nodeId)) throw new Problem(`"${nodeId}" can't be a node id: ids are short, with no dots, spaces or >.`);
+        if (seen.has(nodeId)) throw new Problem(`The id ${nodeId} is used twice; every block and node needs its own.`);
+        seen.add(nodeId);
+        return { id: nodeId, label: text(node.label, 24) || undefined };
+      });
+      const rawEdges = raw.edges === undefined ? [] : raw.edges;
+      if (!Array.isArray(rawEdges) || rawEdges.length > MAX_GRAPH_EDGES) throw new Problem(`The graph ${id} has at most ${MAX_GRAPH_EDGES} edges.`);
+      const edges: GraphEdge[] = [];
+      for (const edge of rawEdges) {
+        const from = isObject(edge) ? text(edge.from) : "";
+        const to = isObject(edge) ? text(edge.to) : "";
+        for (const end of [from, to]) if (!nodes.some((node) => node.id === end)) throw new Problem(`An edge of ${id} names ${end || "nothing"}, which isn't one of its nodes.`);
+        if (from === to) throw new Problem(`The edge ${from}>${to} joins a node to itself, which can't be drawn.`);
+        const next: GraphEdge = { from, to, directed: isObject(edge) && edge.directed === true };
+        if (edges.some((earlier) => edgeId(earlier) === edgeId(next))) throw new Problem(`The edge ${edgeId(next)} is listed twice.`);
+        edges.push(next);
+      }
+      return { id, type: "graph", nodes, edges, title };
+    }
     case "note": {
       const body = text(raw.text, 400);
       if (!body) throw new Problem(`The note ${id} needs its text.`);
       return { id, type: "note", text: body };
     }
     default:
-      throw new Problem(`"${text(raw.type) || "nothing"}" isn't a block type. Use array, tree, chain, table or note.`);
+      throw new Problem(`"${text(raw.type) || "nothing"}" isn't a block type. Use array, tree, chain, table, graph or note.`);
   }
 }
 
-function readStep(raw: unknown, index: number, known: (part: string) => boolean): LessonStep {
+function readStep(raw: unknown, index: number, known: (part: string) => boolean, single: (part: string) => boolean): LessonStep {
   if (!isObject(raw)) throw new Problem(`Step ${index + 1} needs its say.`);
   const say = text(raw.say, MAX_SAY);
   if (!say) throw new Problem(`Step ${index + 1} needs its say: one sentence with the point of the step.`);
@@ -201,6 +247,18 @@ function readStep(raw: unknown, index: number, known: (part: string) => boolean)
     });
     if (tags.length) step.tags = tags;
   }
+  if (raw.set !== undefined && raw.set !== null) {
+    if (!Array.isArray(raw.set)) throw new Problem(`Step ${index + 1}'s set must be a list of { part, text }.`);
+    const changes = raw.set.map((change) => {
+      const part = isObject(change) ? text(change.part, 60) : "";
+      const value = isObject(change) ? text(change.text, 100) : "";
+      if (!known(part)) throw new Problem(`Step ${index + 1} sets ${part || "an empty part"}, which isn't a part of any block.`);
+      if (!single(part)) throw new Problem(`Step ${index + 1} sets ${part}, which is more than one part; set one cell, node or item at a time.`);
+      if (value.length > MAX_SET) throw new Problem(`A set's text is at most ${MAX_SET} characters.`);
+      return { part, text: value };
+    });
+    if (changes.length) step.set = changes;
+  }
   const check = text(raw.check, MAX_CHECK);
   if (check) step.check = check;
   return step;
@@ -217,7 +275,7 @@ export function checkPlan(raw: unknown): Checked {
     const seen = new Set<string>();
     const blocks = raw.blocks.map((block) => readBlock(block, seen));
     const draft: LessonPlan = { title, blocks, steps: [] };
-    const steps = raw.steps.map((step, index) => readStep(step, index, (part) => expand(draft, part) !== null));
+    const steps = raw.steps.map((step, index) => readStep(step, index, (part) => expand(draft, part) !== null, (part) => expand(draft, part)?.length === 1));
     return { ok: true, plan: { title, blocks, steps } };
   } catch (cause) {
     if (cause instanceof Problem) return { ok: false, problem: cause.message };
@@ -339,6 +397,17 @@ function place(plan: LessonPlan): Placed {
         height = Math.max(...levels.values()) * LEVEL + NODE;
         break;
       }
+      case "graph": {
+        // Nodes round a circle, the first at the top, going clockwise.
+        const count = block.nodes.length;
+        const radius = Math.max(120, count * 17);
+        block.nodes.forEach((node, index) => {
+          const angle = -Math.PI / 2 + (2 * Math.PI * index) / count;
+          boxes.set(node.id, { x: radius + NODE / 2 + radius * Math.cos(angle) - NODE / 2, y: bodyY + radius + NODE / 2 + radius * Math.sin(angle) - NODE / 2, width: NODE, height: NODE });
+        });
+        height = 2 * radius + NODE;
+        break;
+      }
       case "note": {
         const lines = Math.max(1, Math.ceil(block.text.length / 60));
         boxes.set(block.id, { x: 0, y: bodyY, width: 640, height: lines * 30 });
@@ -364,6 +433,8 @@ export interface StepState {
   /** One group of leaf parts per outline. */
   highlighted: string[][];
   dimmed: Set<string>;
+  /** Parts whose text a step changed, with the text now. */
+  texts: Map<string, string>;
   tags: { part: string; text: string }[];
 }
 
@@ -374,9 +445,11 @@ export function stateAt(plan: LessonPlan, n: number): StepState {
   const appearsLater = new Set(plan.steps.flatMap((step) => all(step.show)));
   const visible = new Set(plan.blocks.flatMap(leaves).filter((leaf) => !appearsLater.has(leaf)));
   const dimmed = new Set<string>();
+  const texts = new Map<string, string>();
   for (const step of plan.steps.slice(0, at)) {
     all(step.show).forEach((leaf) => visible.add(leaf));
     all(step.dim).forEach((leaf) => dimmed.add(leaf));
+    for (const change of step.set ?? []) all([change.part]).forEach((leaf) => texts.set(leaf, change.text));
   }
   const now = plan.steps[at - 1];
   const highlighted = (now.highlight ?? []).map((part) => (expand(plan, part) ?? []).filter((leaf) => visible.has(leaf))).filter((group) => group.length > 0);
@@ -384,7 +457,7 @@ export function stateAt(plan: LessonPlan, n: number): StepState {
     const leaf = expand(plan, tag.part)?.[0];
     return leaf && visible.has(leaf) ? [{ part: leaf, text: tag.text }] : [];
   });
-  return { visible, highlighted, dimmed, tags };
+  return { visible, highlighted, dimmed, texts, tags };
 }
 
 // ---------------------------------------------------------------- scene
@@ -415,6 +488,15 @@ function tagMarks(box: Box, label: string, row: number, beside: boolean, key: st
   ];
 }
 
+/** A line between two node circles, trimmed to their edges so an arrowhead shows. */
+function segment(a: Box, b: Box): { x: number; y: number; dx: number; dy: number } {
+  const r = NODE / 2;
+  const [ax, ay, bx, by] = [a.x + r, a.y + r, b.x + r, b.y + r];
+  const length = Math.hypot(bx - ax, by - ay) || 1;
+  const [ux, uy] = [(bx - ax) / length, (by - ay) / length];
+  return { x: ax + ux * r, y: ay + uy * r, dx: bx - ax - 2 * ux * r, dy: by - ay - 2 * uy * r };
+}
+
 /** The saved lesson shapes and the overlay marks for step n. */
 export function sceneAt(plan: LessonPlan, n: number): { shapes: Skeleton[]; marks: Skeleton[] } {
   const { boxes, blocks } = place(plan);
@@ -424,7 +506,7 @@ export function sceneAt(plan: LessonPlan, n: number): { shapes: Skeleton[]; mark
     const box = boxes.get(leaf);
     if (!box || !state.visible.has(leaf)) return;
     const dim = state.dimmed.has(leaf);
-    shapes.push({ type: "rectangle", id: `${LESSON_PREFIX}${leaf}`, ...box, backgroundColor: dim ? GREY : "#ffffff", fillStyle: "solid", strokeColor: dim ? FAINT : INK, strokeWidth: 2, label: { text: label, fontSize: 22, strokeColor: dim ? FAINT : INK }, ...extra });
+    shapes.push({ type: "rectangle", id: `${LESSON_PREFIX}${leaf}`, ...box, backgroundColor: dim ? GREY : "#ffffff", fillStyle: "solid", strokeColor: dim ? FAINT : INK, strokeWidth: 2, label: { text: state.texts.get(leaf) ?? label, fontSize: 22, strokeColor: dim ? FAINT : INK }, ...extra });
   };
   for (const { block, x, y, bodyY } of blocks) {
     const anyVisible = leaves(block).some((leaf) => state.visible.has(leaf));
@@ -462,24 +544,45 @@ export function sceneAt(plan: LessonPlan, n: number): { shapes: Skeleton[]; mark
             const from = { x: box.x + NODE / 2, y: box.y + NODE };
             shapes.push({ type: "line", id: `${LESSON_PREFIX}${child.id}-arrow`, x: from.x, y: from.y, points: [[0, 0], [to.x + NODE / 2 - from.x, to.y - from.y]], strokeColor: FAINT, strokeWidth: 2 });
           }
-          shapes.push({ type: "ellipse", id: `${LESSON_PREFIX}${node.id}`, ...box, backgroundColor: dim ? GREY : "#ffffff", fillStyle: "solid", strokeColor: dim ? FAINT : INK, strokeWidth: 2, label: { text: node.label, fontSize: 20, strokeColor: dim ? FAINT : INK } });
+          shapes.push({ type: "ellipse", id: `${LESSON_PREFIX}${node.id}`, ...box, backgroundColor: dim ? GREY : "#ffffff", fillStyle: "solid", strokeColor: dim ? FAINT : INK, strokeWidth: 2, label: { text: state.texts.get(node.id) ?? node.label, fontSize: 20, strokeColor: dim ? FAINT : INK } });
+        }
+        break;
+      case "graph":
+        // Edges first, so the nodes sit on top of their ends.
+        for (const edge of block.edges) {
+          const leaf = edgeId(edge);
+          const [from, to] = [boxes.get(edge.from), boxes.get(edge.to)];
+          if (!from || !to || ![leaf, edge.from, edge.to].every((part) => state.visible.has(part))) continue;
+          const { x, y, dx, dy } = segment(from, to);
+          shapes.push({ type: edge.directed ? "arrow" : "line", id: `${LESSON_PREFIX}${leaf}`, x, y, points: [[0, 0], [dx, dy]], strokeColor: state.dimmed.has(leaf) ? FAINT : INK, strokeWidth: 2 });
+        }
+        for (const node of block.nodes) {
+          const box = boxes.get(node.id);
+          if (!box || !state.visible.has(node.id)) continue;
+          const dim = state.dimmed.has(node.id);
+          shapes.push({ type: "ellipse", id: `${LESSON_PREFIX}${node.id}`, ...box, backgroundColor: dim ? GREY : "#ffffff", fillStyle: "solid", strokeColor: dim ? FAINT : INK, strokeWidth: 2, label: { text: state.texts.get(node.id) ?? node.label ?? node.id, fontSize: 20, strokeColor: dim ? FAINT : INK } });
         }
         break;
       case "note": {
         const box = boxes.get(block.id);
-        if (box && state.visible.has(block.id)) shapes.push({ type: "text", id: `${LESSON_PREFIX}${block.id}`, x: box.x, y: box.y, text: block.text, fontSize: 20, strokeColor: state.dimmed.has(block.id) ? FAINT : INK });
+        if (box && state.visible.has(block.id)) shapes.push({ type: "text", id: `${LESSON_PREFIX}${block.id}`, x: box.x, y: box.y, text: state.texts.get(block.id) ?? block.text, fontSize: 20, strokeColor: state.dimmed.has(block.id) ? FAINT : INK });
         break;
       }
     }
   }
   const treeNodes = new Set(plan.blocks.flatMap((block) => (block.type === "tree" ? leaves(block) : [])));
-  const marks = state.highlighted.flatMap((group, index) =>
-    outline(
-      group.map((leaf) => boxes.get(leaf)).filter((box): box is Box => box !== undefined),
-      undefined,
-      String(index),
-    ),
-  );
+  const edges = new Map(plan.blocks.flatMap((block) => (block.type === "graph" ? block.edges.map((edge): [string, GraphEdge] => [edgeId(edge), edge]) : [])));
+  const marks = state.highlighted.flatMap((group, index) => {
+    const lines = group.filter((leaf) => edges.has(leaf)).flatMap((leaf, k) => {
+      const edge = edges.get(leaf)!;
+      const [from, to] = [boxes.get(edge.from), boxes.get(edge.to)];
+      if (!from || !to) return [];
+      const { x, y, dx, dy } = segment(from, to);
+      return [mark({ type: edge.directed ? "arrow" : "line", id: `${MARK_PREFIX}edge-${index}-${k}`, x, y, points: [[0, 0], [dx, dy]], strokeColor: ACCENT, strokeWidth: 6 })];
+    });
+    const rest = group.filter((leaf) => !edges.has(leaf)).map((leaf) => boxes.get(leaf)).filter((box): box is Box => box !== undefined);
+    return [...outline(rest, undefined, String(index)), ...lines];
+  });
   const rows = new Map<string, number>();
   state.tags.forEach((tag, index) => {
     const box = boxes.get(tag.part);

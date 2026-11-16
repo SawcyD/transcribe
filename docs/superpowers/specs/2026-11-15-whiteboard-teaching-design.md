@@ -153,9 +153,19 @@ Details a builder would otherwise ask about:
   recolours only them. Anything the user draws on the board is left alone and
   saved as usual. A part that is not shown yet is simply not on the board;
   Previous removes it again.
-- Known limit: a part's value cannot change between steps, so a lesson can
-  grow a tree or rule out half an array, but cannot animate a swap in a sort.
-  That needs a `set` on steps and is left for later.
+- Value changes (added after the first build): a step may carry
+  `set: [{ part, text }]`, changing one cell, chain item, table cell, tree or
+  graph node label, or note from that step on (a later `set` on the same part
+  wins; going back a step undoes it). `part` must be a single part, text is at
+  most 40 characters. This is how a swap in a sort or a distance updating in
+  shortest path is shown.
+- Graph block (added after the first build): `{ id, type: "graph", nodes:
+  [{ id, label? }], edges: [{ from, to, directed? }], title? }`, 1 to 12
+  nodes, 0 to 24 edges, laid out on a circle by the app. A node is a part by
+  its id; an edge is the part `from>to` (node ids can't contain `>`). Edges
+  show when both ends do, unless a `show` lists them; a highlighted edge is
+  drawn as a thick accent line over it, a highlighted node gets the usual
+  outline. Undirected by default.
 - The lesson tools act on the open board. If it has no lesson they say so.
   Starting another lesson makes another board; the earlier one stays saved.
 
