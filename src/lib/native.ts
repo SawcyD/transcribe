@@ -240,7 +240,7 @@ export const defaultSettings: AppSettings = {
 async function call<T>(command: string, args?: Record<string, unknown>, fallback?: T): Promise<T> {
   if (!isTauri()) {
     if (fallback !== undefined) return fallback;
-    throw new Error(`${command} requires the VoiceFlow Dev desktop runtime.`);
+    throw new Error(`${command} requires the VoiceFlow desktop runtime.`);
   }
   try {
     return await invoke<T>(command, args);

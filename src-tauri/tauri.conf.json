@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "VoiceFlow Dev",
+  "productName": "VoiceFlow",
   "version": "2.0.0",
   "identifier": "dev.voiceflow.desktop",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "VoiceFlow Dev",
+        "title": "VoiceFlow",
         "backgroundColor": "#1b1c1f",
         "width": 1120,
         "height": 760,
@@ -29,7 +29,7 @@
       },
       {
         "label": "overlay",
-        "title": "VoiceFlow Dev Recording",
+        "title": "VoiceFlow Recording",
         "url": "index.html#/overlay",
         "width": 360,
         "height": 48,

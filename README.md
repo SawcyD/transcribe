@@ -1,6 +1,6 @@
-# VoiceFlow Dev
+# VoiceFlow
 
-VoiceFlow Dev is a local-first Windows voice dictation utility for developers. It is a Tauri v2 desktop app with a React/Vite interface, Rust audio pipeline, Deepgram Nova-3 streaming transcription, OpenAI-compatible cleanup/transforms, SQLite history, and Windows Credential Manager secrets.
+VoiceFlow is a local-first Windows voice dictation utility for developers. It is a Tauri v2 desktop app with a React/Vite interface, Rust audio pipeline, Deepgram Nova-3 streaming transcription, OpenAI-compatible cleanup/transforms, SQLite history, and Windows Credential Manager secrets.
 
 ## Run locally
 

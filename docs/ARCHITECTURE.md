@@ -1,6 +1,6 @@
-# VoiceFlow Dev architecture
+# VoiceFlow architecture
 
-VoiceFlow Dev is a local-first Tauri v2 application. React owns presentation and user preferences; Rust owns microphone access, provider credentials, dictation state, focused-window targeting, insertion, and persistence. A webview never receives an API key.
+VoiceFlow is a local-first Tauri v2 application. React owns presentation and user preferences; Rust owns microphone access, provider credentials, dictation state, focused-window targeting, insertion, and persistence. A webview never receives an API key.
 
 ## Runtime flow
 

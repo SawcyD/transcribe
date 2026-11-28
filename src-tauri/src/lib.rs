@@ -373,7 +373,7 @@ pub fn run() {
             commands::ask_assistant,
         ])
         .run(tauri::generate_context!())
-        .expect("VoiceFlow Dev failed to start");
+        .expect("VoiceFlow failed to start");
 }
 
 /// Reads the debug-logging preference before Tauri is built.

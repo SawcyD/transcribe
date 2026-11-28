@@ -12,13 +12,14 @@ import {
   Wand2,
 } from "lucide-react";
 import { Suspense, useEffect, useState } from "react";
-import { Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Outlet, useNavigate } from "react-router-dom";
 import { NavigationView, type NavigationItem } from "../fluent/NavigationView";
 import { events, native } from "../../lib/native";
 import { hideSplash } from "../../lib/splash";
 
 const MAIN_ITEMS: NavigationItem[] = [
-  { to: "/", label: "Home", icon: Home, end: true },
+  { to: "/", label: "Flow", icon: AudioLines, end: true },
+  { to: "/home", label: "Home", icon: Home },
   { to: "/dictation", label: "Dictation", icon: Mic },
   { to: "/transforms", label: "Transforms", icon: Wand2 },
   { to: "/dictionary", label: "Dictionary", icon: BookOpenText },
@@ -36,7 +37,6 @@ const COMPACT_BREAKPOINT = 900;
 
 export function AppLayout() {
   const navigate = useNavigate();
-  const location = useLocation();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("voiceflow.navigation.collapsed") === "true" || window.innerWidth < COMPACT_BREAKPOINT);
 
   useEffect(() => {
@@ -69,21 +69,7 @@ export function AppLayout() {
     };
   }, [navigate]);
 
-  // Restore the page the user left off on, then keep it recorded as they navigate.
-  useEffect(() => {
-    void native.settings().then((settings) => {
-      if (settings.lastPage && settings.lastPage !== "/") navigate(settings.lastPage, { replace: true });
-    });
-    // Runs once: later navigations are persisted by the effect below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    void native.settings().then((settings) => {
-      if (settings.lastPage === location.pathname) return;
-      void native.saveSettings({ ...settings, lastPage: location.pathname });
-    });
-  }, [location.pathname]);
+  // The window always opens on Flow (the index route); no last-page restore.
 
   return (
     <div className={`app-shell${collapsed ? " app-shell--compact" : ""}`}>

@@ -4,7 +4,7 @@ import { AppLayout } from "../components/layout/AppLayout";
 
 // Every window (main, dock, bubble, agent dock) loads this same app.
 // Loading each screen on demand means the small floating windows don't parse
-// every page at startup, and the main window shows Home without waiting for
+// every page at startup, and the main window shows Flow without waiting for
 // Settings, History, etc.
 const RecordingOverlay = lazy(() => import("../overlay/RecordingOverlay").then((m) => ({ default: m.RecordingOverlay })));
 const AssistantDrawer = lazy(() => import("../assistant/AssistantDrawer").then((m) => ({ default: m.AssistantDrawer })));
@@ -16,6 +16,7 @@ const Roadmap = lazy(() => import("../jobs/Jobs").then((m) => ({ default: m.Road
 const Learning = lazy(() => import("../learning/Learning").then((m) => ({ default: m.Learning })));
 const Toast = lazy(() => import("../toast/Toast").then((m) => ({ default: m.Toast })));
 const Planner = lazy(() => import("../planner/Planner").then((m) => ({ default: m.Planner })));
+const FlowPage = lazy(() => import("../pages/FlowPage").then((m) => ({ default: m.FlowPage })));
 const HomePage = lazy(() => import("../pages/HomePage").then((m) => ({ default: m.HomePage })));
 const DictationPage = lazy(() => import("../pages/DictationPage").then((m) => ({ default: m.DictationPage })));
 const HistoryPage = lazy(() => import("../pages/HistoryPage").then((m) => ({ default: m.HistoryPage })));
@@ -41,7 +42,8 @@ export function AppRouter() {
           <Route path="/learning" element={<Learning />} />
           <Route path="/toast" element={<Toast />} />
           <Route element={<AppLayout />}>
-            <Route index element={<HomePage />} />
+            <Route index element={<FlowPage />} />
+            <Route path="home" element={<HomePage />} />
             <Route path="dictation" element={<DictationPage />} />
             <Route path="history" element={<HistoryPage />} />
             <Route path="dictionary" element={<DictionaryPage />} />
