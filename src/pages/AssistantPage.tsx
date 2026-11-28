@@ -35,7 +35,7 @@ const ASSISTANT_TABS = [
 
 export function AssistantPage() {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
-  const [credentials, setCredentials] = useState<CredentialStatus>({ deepgram: false, cleanup: false, assistant: false, search: false, elevenlabs: false });
+  const [credentials, setCredentials] = useState<CredentialStatus>({ deepgram: false, cleanup: false, assistant: false, search: false, elevenlabs: false, openrouter: false });
   const [section, setSection] = usePageTab(ASSISTANT_TABS);
   const [tab, setTab] = useState<Tab>("chat");
   const [turns, setTurns] = useState<AssistantConversationTurn[]>([]);
@@ -48,7 +48,7 @@ export function AssistantPage() {
   const [chats, setChats] = useState<AssistantChatSummary[]>([]);
   const [chatSearch, setChatSearch] = useState("");
   // Which key is being entered, if any.
-  const [keyDialog, setKeyDialog] = useState<"assistant" | "search" | "elevenlabs" | null>(null);
+  const [keyDialog, setKeyDialog] = useState<"assistant" | "search" | "elevenlabs" | "openrouter" | null>(null);
   const [secret, setSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const conversation = useRef<HTMLDivElement>(null);
@@ -364,8 +364,8 @@ export function AssistantPage() {
             credentials={credentials}
             update={update}
             updateMany={updateMany}
-            onAddKey={() => setKeyDialog("elevenlabs")}
-            onRemoveKey={() => void native.deleteCredential("elevenlabs").then(() => native.credentialStatus().then(setCredentials))}
+            onAddKey={setKeyDialog}
+            onRemoveKey={(kind) => void native.deleteCredential(kind).then(() => native.credentialStatus().then(setCredentials))}
           />
         </SettingsSection>
         <SettingsSection title="What Flow can do">
@@ -477,7 +477,7 @@ export function AssistantPage() {
 
       <ContentDialog
         open={keyDialog !== null}
-        title={keyDialog === "search" ? "Web search key" : keyDialog === "elevenlabs" ? "ElevenLabs API key" : "Assistant API key"}
+        title={keyDialog === "search" ? "Web search key" : keyDialog === "elevenlabs" ? "ElevenLabs API key" : keyDialog === "openrouter" ? "OpenRouter API key" : "Assistant API key"}
         primaryText="Save"
         primaryDisabled={!secret.trim()}
         onPrimary={() => void storeKey()}
@@ -488,7 +488,9 @@ export function AssistantPage() {
             ? "Your Tavily API key, from tavily.com. It lets Flow search the web."
             : keyDialog === "elevenlabs"
               ? "Your ElevenLabs API key. It is only ever sent to ElevenLabs, never to Deepgram."
-              : "Used only for the assistant."}{" "}
+              : keyDialog === "openrouter"
+                ? "Your OpenRouter API key, from openrouter.ai/keys. It is only ever sent to OpenRouter, for Grok's voice."
+                : "Used only for the assistant."}{" "}
           It is never shown again after saving.
         </p>
         <span className="voice-picker">

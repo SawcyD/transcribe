@@ -9,6 +9,8 @@ pub enum CredentialKind {
     Search,
     /// ElevenLabs, when it is the voice agent's speaker.
     ElevenLabs,
+    /// OpenRouter, when Grok is the voice agent's speaker.
+    OpenRouter,
 }
 
 impl CredentialKind {
@@ -19,6 +21,7 @@ impl CredentialKind {
             "assistant" => Ok(Self::Assistant),
             "search" => Ok(Self::Search),
             "elevenlabs" => Ok(Self::ElevenLabs),
+            "openrouter" => Ok(Self::OpenRouter),
             _ => Err(AppError::Configuration(
                 "unknown credential provider".into(),
             )),
@@ -31,6 +34,7 @@ impl CredentialKind {
             Self::Assistant => "assistant-api-key",
             Self::Search => "search-api-key",
             Self::ElevenLabs => "elevenlabs-api-key",
+            Self::OpenRouter => "openrouter-api-key",
         }
     }
 }

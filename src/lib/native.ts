@@ -19,7 +19,7 @@ import type {
   AssistantChatTurn,
 } from "../types/models";
 
-export type CredentialProvider = "deepgram" | "cleanup" | "assistant" | "search" | "elevenlabs";
+export type CredentialProvider = "deepgram" | "cleanup" | "assistant" | "search" | "elevenlabs" | "openrouter";
 
 /** An ElevenLabs speech model (see elevenlabs.rs). */
 export interface ElevenModel {
@@ -220,6 +220,8 @@ export const defaultSettings: AppSettings = {
   elevenModel: "eleven_v4_turbo",
   elevenVoiceId: null,
   elevenVoiceName: null,
+  grokVoice: "eve",
+  grokSpeed: 1,
   elevenExpressive: true,
   elevenIntensity: "balanced",
   numerals: false,
@@ -344,6 +346,7 @@ export const native = {
     assistant: false,
     search: false,
     elevenlabs: false,
+    openrouter: false,
   }),
   setCredential: (provider: CredentialProvider, secret: string) => call<void>("set_provider_credential", { provider, secret }),
   deleteCredential: (provider: CredentialProvider) => call<void>("delete_provider_credential", { provider }),

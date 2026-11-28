@@ -225,7 +225,11 @@ pub async fn speak(line: &Line, rate: u32, mut on_audio: impl FnMut(Vec<u8>) -> 
 pub fn strip_tags(text: &str) -> String {
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let tag = TAG.get_or_init(|| regex::Regex::new(r"\[[A-Za-z][A-Za-z '\-]{0,40}\]").expect("valid tag pattern"));
+    static WRAP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // Grok's delivery tags wrap words, like <whisper>secret</whisper>: keep the words.
+    let wrap = WRAP.get_or_init(|| regex::Regex::new(r"</?(?:soft|whisper|loud|build-intensity|decrease-intensity|higher-pitch|lower-pitch|slow|fast|sing-song|singing|emphasis)>").expect("valid wrap pattern"));
     let without = tag.replace_all(text, "");
+    let without = wrap.replace_all(&without, "");
     without.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -250,6 +254,7 @@ mod tests {
         assert_eq!(strip_tags("[laughs] Okay, [sighs softly] fine."), "Okay, fine.");
         assert_eq!(strip_tags("Item [1] stays"), "Item [1] stays");
         assert_eq!(strip_tags("[whispers]"), "");
+        assert_eq!(strip_tags("[long-pause] Okay. <whisper>It's a secret.</whisper>"), "Okay. It's a secret.");
     }
 
     #[test]

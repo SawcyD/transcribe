@@ -14,6 +14,7 @@ mod sound;
 mod tts;
 mod voice_agent;
 mod elevenlabs;
+mod grok_tts;
 mod launcher;
 mod jobs;
 mod learning;

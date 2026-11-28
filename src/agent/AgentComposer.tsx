@@ -8,7 +8,7 @@ const MAX_IMAGES = 4;
 const MAX_SIDE = 1600;
 
 /** Re-encodes an image as a JPEG data URL no larger than MAX_SIDE. */
-async function shrink(file: Blob): Promise<string> {
+export async function shrink(file: Blob): Promise<string> {
   const bitmap = await createImageBitmap(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");

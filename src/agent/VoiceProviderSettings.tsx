@@ -13,21 +13,26 @@ interface Props {
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => Promise<void>;
   /** Saves several settings at once (switching voice sets id and name together). */
   updateMany: (changes: Partial<AppSettings>) => Promise<void>;
-  onAddKey: () => void;
-  onRemoveKey: () => void;
+  onAddKey: (kind: "elevenlabs" | "openrouter") => void;
+  onRemoveKey: (kind: "elevenlabs" | "openrouter") => void;
 }
+
+/** Grok's built-in voices (grok_tts.rs) and the speeds it accepts (0.7 to 1.5). */
+const GROK_VOICES = ["eve", "ara", "rex", "sal", "leo"];
+const GROK_SPEEDS = [0.8, 0.9, 1, 1.1, 1.2, 1.3];
 
 /** Native commands reject with { message } objects, not Errors. */
 const message = (cause: unknown) =>
   cause instanceof Error ? cause.message : typeof cause === "object" && cause && "message" in cause ? String(cause.message) : String(cause);
 
 /**
- * Who speaks Flow's replies. Deepgram's settings and ElevenLabs' are kept
+ * Who speaks Flow's replies. Deepgram's, ElevenLabs' and Grok's settings are kept
  * separately, so switching back and forth loses nothing. Listening is
  * always Deepgram.
  */
 export function VoiceProviderSettings({ settings, credentials, update, updateMany, onAddKey, onRemoveKey }: Props) {
   const eleven = settings.ttsProvider === "elevenlabs";
+  const grok = settings.ttsProvider === "grok";
   const [models, setModels] = useState<ElevenModel[]>([]);
   const [voices, setVoices] = useState<ElevenVoice[] | null>(null);
   const [loadingVoices, setLoadingVoices] = useState(false);
@@ -102,6 +107,29 @@ export function VoiceProviderSettings({ settings, credentials, update, updateMan
     void audio.play().catch(() => setPreviewing(false));
   };
 
+  const expressiveRows = (
+    <>
+      <SettingsRow
+        label="Expressive speech"
+        description={`Flow adds cues like ${grok ? "[laugh], [sigh] or whispers" : "[laughs] or [sighs]"} where they fit, and the voice performs them. They never show in the transcript.`}
+        action={<ToggleSwitch label="Expressive speech" checked={settings.elevenExpressive} onChange={(value) => void update("elevenExpressive", value)} />}
+      />
+      {settings.elevenExpressive && (
+        <SettingsRow
+          label="Expression intensity"
+          description="How often Flow uses them."
+          action={
+            <select className="settings-combo" aria-label="Expression intensity" value={settings.elevenIntensity} onChange={(event) => void update("elevenIntensity", event.target.value as AppSettings["elevenIntensity"])}>
+              <option value="subtle">Subtle</option>
+              <option value="balanced">Balanced</option>
+              <option value="expressive">Expressive</option>
+            </select>
+          }
+        />
+      )}
+    </>
+  );
+
   return (
     <>
       <SettingsRow
@@ -110,12 +138,13 @@ export function VoiceProviderSettings({ settings, credentials, update, updateMan
         action={
           <select className="settings-combo" aria-label="Speaking voice provider" value={settings.ttsProvider} onChange={(event) => void update("ttsProvider", event.target.value as AppSettings["ttsProvider"])}>
             <option value="deepgram">Deepgram (included)</option>
+            <option value="grok">Grok via OpenRouter (your account)</option>
             <option value="elevenlabs">ElevenLabs (your account)</option>
           </select>
         }
       />
 
-      {!eleven && (
+      {settings.ttsProvider === "deepgram" && (
         <>
           <SettingsRow
             label="Voice agent voice"
@@ -164,11 +193,11 @@ export function VoiceProviderSettings({ settings, credentials, update, updateMan
                     {testing ? "Testing…" : "Test connection"}
                   </Button>
                 )}
-                <Button variant="secondary" onClick={onAddKey}>
+                <Button variant="secondary" onClick={() => onAddKey("elevenlabs")}>
                   {credentials.elevenlabs ? "Replace" : "Add key"}
                 </Button>
                 {credentials.elevenlabs && (
-                  <Button variant="secondary" onClick={onRemoveKey}>
+                  <Button variant="secondary" onClick={() => onRemoveKey("elevenlabs")}>
                     Remove
                   </Button>
                 )}
@@ -239,28 +268,56 @@ export function VoiceProviderSettings({ settings, credentials, update, updateMan
               </span>
             }
           />
-          {(model ?? fallbackModel)?.audioTags ? (
-            <>
-              <SettingsRow
-                label="Expressive speech"
-                description="Flow adds cues like [laughs] or [sighs] where they fit, and the voice performs them. They never show in the transcript."
-                action={<ToggleSwitch label="Expressive speech" checked={settings.elevenExpressive} onChange={(value) => void update("elevenExpressive", value)} />}
-              />
-              {settings.elevenExpressive && (
-                <SettingsRow
-                  label="Expression intensity"
-                  description="How often Flow uses them."
-                  action={
-                    <select className="settings-combo" aria-label="Expression intensity" value={settings.elevenIntensity} onChange={(event) => void update("elevenIntensity", event.target.value as AppSettings["elevenIntensity"])}>
-                      <option value="subtle">Subtle</option>
-                      <option value="balanced">Balanced</option>
-                      <option value="expressive">Expressive</option>
-                    </select>
-                  }
-                />
-              )}
-            </>
-          ) : null}
+          {(model ?? fallbackModel)?.audioTags ? expressiveRows : null}
+        </>
+      )}
+
+      {grok && (
+        <>
+          <SettingsRow
+            label="OpenRouter API key"
+            description="From openrouter.ai/keys. Grok's voice costs about $15 per million characters, billed by OpenRouter. Stored in Windows Credential Manager and only ever sent to OpenRouter."
+            action={
+              <span className="voice-picker">
+                <span className="settings-row__value">{credentials.openrouter ? "Configured" : "Not set"}</span>
+                <Button variant="secondary" onClick={() => onAddKey("openrouter")}>
+                  {credentials.openrouter ? "Replace" : "Add key"}
+                </Button>
+                {credentials.openrouter && (
+                  <Button variant="secondary" onClick={() => onRemoveKey("openrouter")}>
+                    Remove
+                  </Button>
+                )}
+              </span>
+            }
+          />
+          <SettingsRow
+            label="Voice"
+            description="Grok's built-in voices. Takes effect on the next conversation."
+            action={
+              <select className="settings-combo" aria-label="Grok voice" value={settings.grokVoice} onChange={(event) => void update("grokVoice", event.target.value)}>
+                {GROK_VOICES.map((voice) => (
+                  <option key={voice} value={voice}>
+                    {voice[0].toUpperCase() + voice.slice(1)}
+                  </option>
+                ))}
+              </select>
+            }
+          />
+          <SettingsRow
+            label="Speed"
+            description="How fast Grok talks."
+            action={
+              <select className="settings-combo" aria-label="Grok speed" value={settings.grokSpeed} onChange={(event) => void update("grokSpeed", Number(event.target.value))}>
+                {GROK_SPEEDS.map((speed) => (
+                  <option key={speed} value={speed}>
+                    {speed === 1 ? "1.0× (normal)" : `${speed}×`}
+                  </option>
+                ))}
+              </select>
+            }
+          />
+          {expressiveRows}
         </>
       )}
     </>

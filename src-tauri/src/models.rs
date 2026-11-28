@@ -256,7 +256,7 @@ pub struct AppSettings {
     pub voice_agent_personality: String,
     /// Let the voice agent open apps and websites when asked.
     pub voice_agent_can_act: bool,
-    /// Who speaks the voice agent's replies: "deepgram" or "elevenlabs".
+    /// Who speaks the voice agent's replies: "deepgram", "elevenlabs" or "grok".
     /// Listening (speech to text) is always Deepgram.
     pub tts_provider: String,
     /// ElevenLabs model id (see `elevenlabs::MODELS`).
@@ -264,7 +264,10 @@ pub struct AppSettings {
     /// ElevenLabs voice id and its name, for showing without a fetch.
     pub eleven_voice_id: Option<String>,
     pub eleven_voice_name: Option<String>,
-    /// Let the agent write audio tags like [laughs] for models that perform them.
+    /// Grok voice id (see `grok_tts::VOICES`) and speaking speed, 0.7 to 1.5.
+    pub grok_voice: String,
+    pub grok_speed: f32,
+    /// Let the agent write audio tags like [laughs] for voices that perform them.
     pub eleven_expressive: bool,
     /// "subtle", "balanced" or "expressive": how often it uses them.
     pub eleven_intensity: String,
@@ -346,6 +349,8 @@ impl Default for AppSettings {
             eleven_model: crate::elevenlabs::DEFAULT_MODEL.into(),
             eleven_voice_id: None,
             eleven_voice_name: None,
+            grok_voice: crate::grok_tts::DEFAULT_VOICE.into(),
+            grok_speed: 1.0,
             eleven_expressive: true,
             eleven_intensity: "balanced".into(),
             numerals: false,
@@ -445,8 +450,14 @@ impl AppSettings {
         ) {
             return Err("overlay position is not a supported anchor".into());
         }
-        if !matches!(self.tts_provider.as_str(), "deepgram" | "elevenlabs") {
-            return Err("text to speech provider must be deepgram or elevenlabs".into());
+        if !matches!(self.tts_provider.as_str(), "deepgram" | "elevenlabs" | "grok") {
+            return Err("text to speech provider must be deepgram, elevenlabs or grok".into());
+        }
+        if !crate::grok_tts::is_voice(&self.grok_voice) {
+            return Err("unknown Grok voice".into());
+        }
+        if !(0.7..=1.5).contains(&self.grok_speed) {
+            return Err("Grok speed must be between 0.7 and 1.5".into());
         }
         if !matches!(self.eleven_intensity.as_str(), "subtle" | "balanced" | "expressive") {
             return Err("expression intensity must be subtle, balanced or expressive".into());
@@ -489,6 +500,7 @@ pub struct CredentialStatus {
     pub assistant: bool,
     pub search: bool,
     pub elevenlabs: bool,
+    pub openrouter: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

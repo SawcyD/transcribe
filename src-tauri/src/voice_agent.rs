@@ -132,7 +132,7 @@ impl AgentHandle {
     }
 }
 
-/// Speaks the agent's lines through ElevenLabs instead of Deepgram's own
+/// Speaks the agent's lines through ElevenLabs or Grok instead of Deepgram's own
 /// voice, one line at a time, in order. Audio comes back tagged with the
 /// generation it belongs to, so lines cancelled by an interruption are
 /// dropped even if some of their audio is already on its way.
@@ -148,7 +148,7 @@ struct ExternalVoice {
 type ExternalAudio = (u64, Result<Vec<u8>, String>);
 
 impl ExternalVoice {
-    fn start(voice_id: String, model: &'static crate::elevenlabs::Model, audio: mpsc::UnboundedSender<ExternalAudio>) -> Self {
+    fn start(speaker: Speaker, audio: mpsc::UnboundedSender<ExternalAudio>) -> Self {
         let (lines, mut queue) = mpsc::unbounded_channel::<(u64, String)>();
         let generation = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
@@ -156,11 +156,14 @@ impl ExternalVoice {
         let worker = tauri::async_runtime::spawn(async move {
             while let Some((line_generation, text)) = queue.recv().await {
                 if current.load(Ordering::SeqCst) == line_generation {
-                    let line = crate::elevenlabs::Line { text, voice_id: voice_id.clone(), model };
-                    let result = crate::elevenlabs::speak(&line, OUTPUT_RATE, |bytes| {
-                        current.load(Ordering::SeqCst) == line_generation && audio.send((line_generation, Ok(bytes))).is_ok()
-                    })
-                    .await;
+                    let on_audio = |bytes| current.load(Ordering::SeqCst) == line_generation && audio.send((line_generation, Ok(bytes))).is_ok();
+                    let result = match &speaker {
+                        Speaker::Eleven { voice_id, model } => {
+                            let line = crate::elevenlabs::Line { text, voice_id: voice_id.clone(), model };
+                            crate::elevenlabs::speak(&line, OUTPUT_RATE, on_audio).await
+                        }
+                        Speaker::Grok { voice, speed } => crate::grok_tts::speak(&text, voice, *speed, on_audio).await,
+                    };
                     if let Err(error) = result {
                         let _ = audio.send((line_generation, Err(error.to_string())));
                     }
@@ -199,11 +202,13 @@ impl Drop for ExternalVoice {
     }
 }
 
-/// The ElevenLabs voice the user picked, if ElevenLabs is the speaker.
-struct ElevenChoice {
-    voice_id: String,
-    model: &'static crate::elevenlabs::Model,
+/// Who speaks instead of Deepgram, and with which voice.
+enum Speaker {
+    Eleven { voice_id: String, model: &'static crate::elevenlabs::Model },
+    Grok { voice: String, speed: f32 },
 }
+
+const _: () = assert!(crate::grok_tts::PCM_RATE == OUTPUT_RATE, "Grok audio must match the player's rate");
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -300,7 +305,7 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
         .map_err(|error| AppError::Credential(error.to_string()))?
         .inspect_err(|error| fail_start(app, error.to_string()))?;
 
-    let eleven = if settings.tts_provider == "elevenlabs" {
+    let speaker = if settings.tts_provider == "elevenlabs" {
         let has_key = tokio::task::spawn_blocking(|| security::exists(CredentialKind::ElevenLabs)).await.unwrap_or(false);
         let Some(voice_id) = settings.eleven_voice_id.clone().filter(|id| !id.is_empty()) else {
             let message = "Pick an ElevenLabs voice in Assistant, Flow voice agent, or switch back to Deepgram.".to_owned();
@@ -312,14 +317,24 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
             fail_start(app, message.clone());
             return Err(AppError::Credential(message));
         }
-        Some(ElevenChoice { voice_id, model: crate::elevenlabs::model(&settings.eleven_model) })
+        Some(Speaker::Eleven { voice_id, model: crate::elevenlabs::model(&settings.eleven_model) })
+    } else if settings.tts_provider == "grok" {
+        if !tokio::task::spawn_blocking(|| security::exists(CredentialKind::OpenRouter)).await.unwrap_or(false) {
+            let message = "Add your OpenRouter API key in Assistant, Flow voice agent, or switch back to Deepgram.".to_owned();
+            fail_start(app, message.clone());
+            return Err(AppError::Credential(message));
+        }
+        Some(Speaker::Grok { voice: settings.grok_voice.clone(), speed: settings.grok_speed })
     } else {
         None
     };
-    let audio_tags = eleven
-        .as_ref()
-        .filter(|choice| choice.model.audio_tags && settings.eleven_expressive)
-        .map(|_| settings.eleven_intensity.as_str());
+    let performs_tags = match &speaker {
+        Some(Speaker::Eleven { model, .. }) => model.audio_tags,
+        Some(Speaker::Grok { .. }) => true,
+        None => false,
+    };
+    let audio_tags = Some(settings.eleven_intensity.as_str()).filter(|_| performs_tags && settings.eleven_expressive);
+    let grok_tags = matches!(speaker, Some(Speaker::Grok { .. }));
 
     let memory = if settings.assistant_remember_chats {
         recent_memory(state)
@@ -341,6 +356,7 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
         can_act: settings.voice_agent_can_act,
         can_search,
         audio_tags,
+        grok_tags,
         has_resume,
     });
 
@@ -417,7 +433,7 @@ pub async fn start(app: &AppHandle, state: &AppState) -> Result<(), AppError> {
             stop_receiver,
             typed_receiver,
             settings,
-            eleven,
+            speaker,
         )
         .await;
         drop(capture.stop());
@@ -446,11 +462,11 @@ async fn run(
     mut stop: oneshot::Receiver<()>,
     mut typed: mpsc::UnboundedReceiver<String>,
     settings: crate::models::AppSettings,
-    eleven: Option<ElevenChoice>,
+    speaker: Option<Speaker>,
 ) -> Result<(), AppError> {
     // ElevenLabs audio arrives here; Deepgram's own audio is then ignored.
     let (external_audio, mut external_pieces) = mpsc::unbounded_channel::<ExternalAudio>();
-    let mut external = eleven.map(|choice| ExternalVoice::start(choice.voice_id, choice.model, external_audio.clone()));
+    let mut external = speaker.map(|speaker| ExternalVoice::start(speaker, external_audio.clone()));
     drop(external_audio);
     // ElevenLabs is still talking after Deepgram says its audio is done.
     let mut speaking_externally = false;
@@ -557,13 +573,13 @@ async fn run(
                     Err(error) => {
                         // Keep the call going on Deepgram's voice (already part of
                         // the conversation, so no extra provider), and say why.
-                        log::warn!("ElevenLabs speech failed: {error}");
+                        log::warn!("External speech failed: {error}");
                         external = None;
                         let _ = app.emit("agent-transcript", AgentTranscriptEvent {
                             role: "notice".into(),
                             content: format!("{error} Switched to the Deepgram voice for this call."),
                         });
-                        let plain = serde_json::json!({ "type": "UpdatePrompt", "prompt": "From now on, never write audio tags in square brackets." });
+                        let plain = serde_json::json!({ "type": "UpdatePrompt", "prompt": "From now on, never write audio or speech tags in square or angle brackets." });
                         socket
                             .send(Message::Text(plain.to_string().into()))
                             .await
@@ -946,6 +962,8 @@ pub(crate) struct AgentSetup<'a> {
     pub can_search: bool,
     /// Expression intensity, when the voice performs audio tags like [laughs].
     pub audio_tags: Option<&'a str>,
+    /// The tags are Grok's set rather than ElevenLabs'.
+    pub grok_tags: bool,
     pub has_resume: bool,
 }
 
@@ -954,14 +972,18 @@ pub(crate) struct AgentSetup<'a> {
 const PLAIN_SPEECH: &str = "Everything you write is spoken aloud, so never write stage directions, actions or sound effects such as *sigh*, (laughs) or [pause]: they would be read out as words. Show feeling through what you say instead, like \"Ugh. Fine.\" or \"Ha, nice.\"";
 
 pub(crate) fn agent_settings(setup: &AgentSetup) -> serde_json::Value {
-    let AgentSetup { voice, expressivity, personality, profile, memory, can_see_screen, can_act, can_search, audio_tags, has_resume } = *setup;
+    let AgentSetup { voice, expressivity, personality, profile, memory, can_see_screen, can_act, can_search, audio_tags, grok_tags, has_resume } = *setup;
     let voice = if voice.starts_with("flux-") { voice } else { DEFAULT_VOICE };
     let mut prompt = String::from(
         "Your name is Flow. You are VoiceFlow's voice assistant, talking with the user out loud. Keep replies short and conversational: one to three sentences, no lists, no Markdown, no code blocks, nothing that only makes sense when read. {speech} When the user says goodbye or wants to stop, call end_conversation. Ask a short follow-up question when it helps. If you don't know something, say so. Match the user's energy: upbeat when they're excited, gentle when they're down.
 
 If the user asks for a mock interview, interview prep or interview mode, become the interviewer. First ask what role and company it's for and which kind they want (behavioral, technical, or both) unless they already said. With no preference, start with behavioral questions. Ask exactly one question at a time and wait for the full answer. Follow up on vague answers the way a real interviewer would. For technical questions, state the problem clearly, let them think out loud, and give a small hint only if they are stuck or ask. Don't give feedback after each answer unless they ask. Stay in the interviewer role until they say they're done, then give brief, honest feedback: what was strong, what to improve, and one concrete thing to practice.",
     );
-    let speech = audio_tags.map_or_else(|| PLAIN_SPEECH.to_owned(), crate::elevenlabs::tag_instructions);
+    let speech = match (audio_tags, grok_tags) {
+        (None, _) => PLAIN_SPEECH.to_owned(),
+        (Some(intensity), true) => crate::grok_tts::tag_instructions(intensity),
+        (Some(intensity), false) => crate::elevenlabs::tag_instructions(intensity),
+    };
     prompt = prompt.replacen("{speech}", &speech, 1);
     if can_see_screen {
         prompt.push_str("\n\nYou can see the user's screen with the look_at_screen tool. Use it when they ask about what they're working on or what's on screen. In a technical interview, use it to read their code when they say they're done, ask for a hint, or ask you to check it. Say a few words first, like \"let me take a look\", because it takes a few seconds.");
@@ -1263,6 +1285,7 @@ mod tests {
             can_act: false,
             can_search: false,
             audio_tags: None,
+            grok_tags: false,
             has_resume: false,
         }
     }

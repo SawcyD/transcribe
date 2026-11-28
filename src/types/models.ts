@@ -155,7 +155,10 @@ export interface AppSettings {
   voiceAgentCanAct: boolean;
   wakeWordEnabled: boolean;
   /** Who speaks the voice agent's replies. Listening is always Deepgram. */
-  ttsProvider: "deepgram" | "elevenlabs";
+  ttsProvider: "deepgram" | "elevenlabs" | "grok";
+  /** Grok voice id (eve, ara, rex, sal, leo) and speed, 0.7 to 1.5. */
+  grokVoice: string;
+  grokSpeed: number;
   elevenModel: string;
   elevenVoiceId: string | null;
   elevenVoiceName: string | null;
@@ -207,6 +210,7 @@ export interface CredentialStatus {
   assistant: boolean;
   search: boolean;
   elevenlabs: boolean;
+  openrouter: boolean;
 }
 
 export interface AssistantStateEvent { requestId: string; state: "thinking" | "streaming" | "completed" | "error"; message?: string; }

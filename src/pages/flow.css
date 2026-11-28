@@ -1,0 +1,48 @@
+/* Flow: a chat-shaped, voice-first page. */
+.flow-chat { display: flex; flex-direction: column; height: 100%; min-height: 100vh; }
+.flow-chat__bar { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; }
+.flow-chat__title { font-size: 15px; font-weight: 600; }
+
+/* Empty: greeting and composer sit together in the middle, like a new chat. */
+.flow-chat--empty { justify-content: center; }
+.flow-chat--empty .flow-chat__bar { position: absolute; top: 0; left: 0; right: 0; }
+.flow-chat { position: relative; }
+.flow-chat__greeting { margin: 0 0 22px; text-align: center; font-size: 28px; font-weight: 500; letter-spacing: -.02em; }
+
+.flow-chat__log { flex: 1; display: flex; flex-direction: column; gap: 14px; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 8px 0 24px; }
+.flow-turn { max-width: 85%; font-size: 15px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.flow-turn--user { align-self: flex-end; padding: 9px 15px; border-radius: 18px; background: var(--control-active); }
+.flow-turn--flow { align-self: flex-start; color: var(--ink); }
+.flow-turn--notice { align-self: center; margin: 0; color: var(--muted); font-size: 12px; }
+
+.flow-chat__dock { position: sticky; bottom: 0; width: min(760px, calc(100% - 32px)); margin: 0 auto; padding: 0 0 14px; }
+.flow-chat:not(.flow-chat--empty) .flow-chat__dock { background: linear-gradient(transparent, var(--bg) 30%); padding-top: 16px; }
+
+.flow-composer { border-radius: 26px; background: var(--surface-raised); box-shadow: var(--shadow-card); }
+.flow-composer:focus-within { box-shadow: 0 0 0 1px var(--control-active), var(--shadow-card); }
+.flow-composer__row { display: flex; align-items: flex-end; gap: 6px; padding: 8px; }
+.flow-composer__field { flex: 1; min-height: 38px; padding: 9px 4px; border: 0; outline: 0; resize: none; background: transparent; color: var(--ink); font: inherit; font-size: 15px; line-height: 20px; }
+.flow-composer__field::placeholder { color: var(--faint); }
+.flow-composer__images { display: flex; gap: 8px; padding: 10px 12px 0; }
+.flow-composer__thumb { position: relative; }
+.flow-composer__thumb img { width: 56px; height: 56px; border-radius: 10px; object-fit: cover; display: block; }
+.flow-composer__thumb button { position: absolute; top: -6px; right: -6px; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%; background: var(--ink); color: var(--bg); cursor: pointer; }
+
+.flow-icon-button { display: grid; place-items: center; flex: none; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer; }
+.flow-icon-button:hover:not(:disabled) { background: var(--control-hover); color: var(--ink); }
+.flow-icon-button:disabled { opacity: .4; cursor: default; }
+.flow-icon-button--send { background: var(--control-active); color: var(--ink); }
+
+/* The voice button is the main action, so it's the one filled control. */
+.flow-voice-button { display: grid; place-items: center; flex: none; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 50%; background: var(--ink); color: var(--bg); cursor: pointer; transition: transform .15s ease, background .15s ease; }
+.flow-voice-button:hover { transform: scale(1.06); }
+.flow-voice-button:active { transform: scale(.96); }
+.flow-voice-button--live { background: var(--danger); color: #fff; }
+
+.flow-chat__status { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 18px; margin: 10px 0 0; color: var(--muted); font-size: 12px; text-align: center; }
+.flow-chat__status--error { color: var(--danger); }
+.flow-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.flow-dot--listening { background: var(--mint); animation: flow-pulse 1.4s ease-in-out infinite; }
+.flow-dot--speaking { background: var(--accent); animation: flow-pulse .9s ease-in-out infinite; }
+@keyframes flow-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .flow-dot, .flow-voice-button { animation: none; transition: none; } }

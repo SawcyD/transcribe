@@ -269,6 +269,7 @@ pub async fn credential_status() -> Result<CredentialStatus, AppError> {
         assistant: security::exists(CredentialKind::Assistant),
         search: security::exists(CredentialKind::Search),
         elevenlabs: security::exists(CredentialKind::ElevenLabs),
+        openrouter: security::exists(CredentialKind::OpenRouter),
     })
     .await
     .map_err(|error| AppError::Credential(error.to_string()))
